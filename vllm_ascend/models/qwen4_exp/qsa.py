@@ -1217,7 +1217,7 @@ class AscendQSACompressedKeyBackend(QSAIndexerBackend):
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def get_attn_backend(self) -> type[AttentionBackend]:
         block_size = self.cache_config.block_size
-        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
+        if use_qsa_hotpath() and block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
             return AscendQSACompressedKeyBackend
         return super().get_attn_backend()
 
@@ -1323,7 +1323,7 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
 class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
         block_size = self.cache_config.block_size
-        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
+        if use_qsa_hotpath() and block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0:
             return AscendPCPQSACompressedKeyBackend
         return AscendPCPQSAIndexerBackend
 
