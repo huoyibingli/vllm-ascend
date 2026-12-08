@@ -38,7 +38,6 @@ on:
         type: choice
         options:
           - main
-          - releases/v0.34.0
           - releases/v0.32.0rc
           - releases/v0.30.0
           - releases/v0.29.0rc
@@ -80,7 +79,7 @@ permissions:
 
 jobs:
   setup-matrix:
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-amd64-cpu-2-hk
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       has_matrix: ${{ steps.matrix.outputs.has_matrix }}
