@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+MEGA_MOE_BF16_NZ_PACKAGE = "cann_ops_transformer_custom"
 
 
 def is_mega_moe_supported() -> bool:
@@ -550,6 +551,7 @@ class AscendConfig:
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
+            "mega_moe_bf16_nz": false,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -698,6 +700,7 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
+    mega_moe_bf16_nz: bool = Field(default=False, strict=True)
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
@@ -775,6 +778,15 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.mega_moe_bf16_nz:
+            if self.enable_fused_mc2 != 2:
+                raise ValueError("mega_moe_bf16_nz requires enable_fused_mc2=2.")
+            if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_BF16_NZ):
+                raise ValueError("mega_moe_bf16_nz is only supported on Ascend A2 (910B).")
+            if importlib.util.find_spec(MEGA_MOE_BF16_NZ_PACKAGE) is None:
+                raise ValueError(
+                    "mega_moe_bf16_nz requires the matching cann_ops_transformer_custom MegaMoe wheel and OPP."
+                )
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
@@ -786,7 +798,9 @@ class AscendConfig:
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
-            self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
+            self._megamoe_supported = (
+                self.mega_moe_bf16_nz or importlib.util.find_spec("cann_ops_transformer") is not None
+            )
             if self.enable_fused_mc2 == 3 and not self._megamoe_supported:
                 logger.warning_once(
                     "enable_fused_mc2=3 requires the cann_ops_transformer package; "
@@ -1037,6 +1051,7 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        self._validate_mega_moe_bf16_nz(vc, effective_flashcomm)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
@@ -1116,6 +1131,48 @@ class AscendConfig:
             raise ValueError(
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
+            )
+
+    def _validate_mega_moe_bf16_nz(self, vc: VllmConfig, effective_flashcomm: bool) -> None:
+        if not self.mega_moe_bf16_nz:
+            return
+
+        parallel = vc.parallel_config
+        model = vc.model_config
+        tp = parallel.tensor_parallel_size
+        if (
+            self.enable_fused_mc2 != 1
+            or not parallel.enable_expert_parallel
+            or not 2 <= tp <= 64
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or getattr(parallel, "decode_context_parallel_size", 1) != 1
+            or getattr(parallel, "use_sequence_parallel_moe", False)
+            or effective_flashcomm
+        ):
+            raise ValueError(
+                "mega_moe_bf16_nz requires active MegaMoe with TP=EP in [2, 64], DP/PP/PCP/DCP=1, "
+                "and FlashComm and sequence-parallel MoE disabled."
+            )
+        if model is None or str(model.dtype) != "torch.bfloat16" or vc.quant_config is not None:
+            raise ValueError("mega_moe_bf16_nz requires an unquantized BF16 model.")
+        num_experts = model.get_num_experts()
+        if not 1 <= num_experts // tp <= 128 or num_experts % tp != 0:
+            raise ValueError("mega_moe_bf16_nz requires 1–128 experts per rank, evenly distributed across EP.")
+        if (
+            getattr(parallel, "enable_eplb", False)
+            or self.eplb_config.expert_placement_path is not None
+            or self.enable_force_eplb
+            or vc.lora_config is not None
+            or vc.speculative_config is not None
+            or getattr(model, "enable_sleep_mode", False)
+            or getattr(vc, "weight_transfer_config", None) is not None
+            or getattr(vc, "kv_transfer_config", None) is not None
+        ):
+            raise ValueError(
+                "mega_moe_bf16_nz requires static experts with EPLB, LoRA, speculative decoding, "
+                "sleep mode and weight/KV transfer disabled."
             )
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
