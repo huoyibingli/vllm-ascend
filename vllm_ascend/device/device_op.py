@@ -1039,15 +1039,24 @@ class BaseDeviceAdaptor:
         fused_fwd,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
-        # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
-        # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
+        indices128 = getattr(prebuilt_meta, "chunk_indices_chunk128_host", None)
+        use_chunk128 = indices128 is not None
+        if use_chunk128:
+            # The legacy chunk128 kernel needs pre-normalized BNSD Q/K and K-first state.
+            from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+
+            q = l2norm_fwd(q.transpose(1, 2).contiguous()).contiguous()
+            k = l2norm_fwd(k.transpose(1, 2).contiguous()).contiguous()
+            v = v.transpose(1, 2).contiguous()
             layout = "BNSD"
         else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
+            head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+            if all(x.is_contiguous() for x in head_first_qkv):
+                q, k, v = head_first_qkv
+                layout = "BNSD"
+            else:
+                q, k, v = (x.contiguous() for x in (q, k, v))
+                layout = "BSND"
         g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
@@ -1055,12 +1064,15 @@ class BaseDeviceAdaptor:
         initial_state = initial_state.contiguous()
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
+        chunk_indices = indices128 if use_chunk128 else prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
         initial_state_kern = initial_state
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
             initial_state_kern = initial_state[keep_meta]
+
+        if use_chunk128:
+            initial_state_kern = initial_state_kern.transpose(-1, -2).contiguous()
 
         output, final_state, *_ = fused_fwd(
             q,
@@ -1070,18 +1082,20 @@ class BaseDeviceAdaptor:
             beta,
             initial_state=initial_state_kern,
             output_final_state=True,
-            chunk_size=64,
+            chunk_size=128 if use_chunk128 else 64,
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             scale=scale,
             layout=layout,
             use_exp2=False,
-            use_qk_l2norm_in_kernel=True,
+            use_qk_l2norm_in_kernel=not use_chunk128,
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
-            state_v_first=True,
+            state_v_first=not use_chunk128,
         )
+        if use_chunk128:
+            final_state = final_state.transpose(-1, -2).contiguous()
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state

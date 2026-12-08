@@ -145,6 +145,8 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    # Only populated for the A2/A3 FLA chunk128 path. Fallbacks keep chunk64.
+    chunk_indices_chunk128_host: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -336,6 +338,13 @@ def _build_non_spec_chunked_prefill_metadata(
     else:
         cu_seqlens_kern = tuple(cu_seqlens_kern)
 
+    config = getattr(getattr(builder, "vllm_config", None), "additional_config", None) or {}
+    chunk_indices_chunk128_host = None
+    if config.get("fla_gdn_chunk_size") == 128:
+        # prepare_chunk_indices numbers only nonempty sequences, matching keep_meta.
+        indices128 = prepare_chunk_indices(cu_seqlens_cpu, 128)
+        chunk_indices_chunk128_host = tuple(indices128.to(torch.int64).reshape(-1).tolist())
+
     # Use the same index builder as chunk64, with the compacted sequence IDs
     # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
     chunk_indices_chunk32_host = None
@@ -371,6 +380,7 @@ def _build_non_spec_chunked_prefill_metadata(
         cu_seqlens_host=cu_seqlens_host,
         chunk_indices_chunk64_host=tuple(chunk_indices_chunk64.to(torch.int64).reshape(-1).tolist()),
         chunk_indices_chunk32_host=chunk_indices_chunk32_host,
+        chunk_indices_chunk128_host=chunk_indices_chunk128_host,
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
         keep_meta=keep_meta,
