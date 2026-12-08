@@ -37,6 +37,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.ops.fused_moe.megamoe_bf16_nz import pack_bf16_nz_expert_weights
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     FusedExpertsResult,
@@ -108,7 +109,8 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
         # Keep expert-aware loaders attached for later online weight updates.
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        ascend_config = get_ascend_config()
+        enable_fused_mc2 = ascend_config.enable_fused_mc2
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
@@ -143,6 +145,12 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     )
                     layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
                     layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+                elif ascend_config.mega_moe_bf16_nz:
+                    # Keep the registered parameters so the ordinary GMM path reads these same allocations.
+                    w13, w2 = pack_bf16_nz_expert_weights(layer.w13_weight.data, layer.w2_weight.data)
+                    layer.w13_weight.data = w13
+                    layer.w2_weight.data = w2
+                    torch.npu.empty_cache()
                 else:
                     layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
                     layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]

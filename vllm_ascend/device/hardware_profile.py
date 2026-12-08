@@ -72,6 +72,8 @@ class HardwareCapability(Enum):
     SCATTER_ND_FP8_CACHE_STORE = auto()
     # Allow the CANN MegaMoe fused-MC2 path when its model, EP, and config checks pass.
     CANN_MEGAMOE = auto()
+    # A2 BF16 batched FRACTAL_NZ routed weights with the custom MegaMoe package.
+    CANN_MEGAMOE_BF16_NZ = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
@@ -465,6 +467,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # x_active_mask handling to a convention the A2 operator does
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
+                HardwareCapability.CANN_MEGAMOE_BF16_NZ,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(
