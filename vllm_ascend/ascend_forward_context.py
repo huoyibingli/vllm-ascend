@@ -32,6 +32,7 @@ class MoECommType(Enum):
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
+_MRV2_PURE_PREFILL: ContextVar[bool] = ContextVar("_MRV2_PURE_PREFILL", default=False)
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
@@ -84,6 +85,26 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+@contextmanager
+def mrv2_prefill_batch_scope():
+    """Reset the request phase around each scheduler step, including dummy runs."""
+    token = _MRV2_PURE_PREFILL.set(False)
+    try:
+        yield
+    finally:
+        _MRV2_PURE_PREFILL.reset(token)
+
+
+def set_mrv2_prefill_batch(is_prefilling) -> None:
+    # All flags describe real scheduled requests. Padding and dummy shapes
+    # must not supply phase information for a captured decode graph.
+    _MRV2_PURE_PREFILL.set(bool(is_prefilling.size and is_prefilling.all()))
+
+
+def is_mrv2_prefill_batch() -> bool:
+    return _MRV2_PURE_PREFILL.get()
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
@@ -95,6 +116,13 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
     )
+
+
+def use_cann_megamoe_for_batch(vllm_config: VllmConfig, moe_comm_type: MoECommType | None) -> bool:
+    # Keep the legacy capability marker for other MegaMoe modes.
+    if getattr(get_ascend_config(), "mega_moe_bf16_nz", False) and moe_comm_type is not MoECommType.FUSED_MC2:
+        return False
+    return use_cann_megamoe(vllm_config)
 
 
 @contextmanager
@@ -164,7 +192,7 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.use_mega_moe = use_cann_megamoe_for_batch(vllm_config, moe_comm_type)
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -235,27 +263,16 @@ def set_ascend_forward_context(
 
 _mc2_tokens_capacity: int | None = None
 _mc2_rank_tokens_capacity: int | None = None
+_unfused_mc2_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
 
 
-def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
-    global _mc2_tokens_capacity, _mc2_rank_tokens_capacity
-    if _mc2_tokens_capacity is not None:
-        return
-
-    ascend_config = get_ascend_config()
-    use_mega_moe = use_cann_megamoe(vllm_config)
-
-    # Shared-expert MegaMoe also handles scheduler-sized profile runs on
-    # decode-only nodes, so its symmetric buffer must cover the profile batch.
-    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or (
-        use_mega_moe and (not _is_decode_only_node(vllm_config) or ascend_config.megamoe_shared_expert_fusion)
-    )
+def _get_mc2_token_budget(vllm_config, max_num_reqs, uniform_decode_query_len, use_scheduler_capacity):
     if use_scheduler_capacity:
-        max_num_tokens = get_pcp_profile_num_tokens(
+        return get_pcp_profile_num_tokens(
             vllm_config, vllm_config.scheduler_config.max_num_batched_tokens, max_num_reqs
         )
-    elif vllm_config.compilation_config.cudagraph_capture_sizes:
+    if vllm_config.compilation_config.cudagraph_capture_sizes:
         max_num_tokens = vllm_config.compilation_config.max_cudagraph_capture_size
         compilation_config = vllm_config.compilation_config
         decode_sizes = compilation_config.decode_cudagraph_capture_request_sizes
@@ -281,9 +298,36 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
                 compilation_config.max_prefill_cudagraph_capture_tokens or 0,
                 max((num_reqs * query_len for num_reqs, query_len in target_shapes), default=0),
             )
-    else:
-        max_num_tokens = max_num_reqs * uniform_decode_query_len
+        return max_num_tokens
+    return max_num_reqs * uniform_decode_query_len
+
+
+def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
+    global _mc2_tokens_capacity, _mc2_rank_tokens_capacity, _unfused_mc2_tokens_capacity
+    if _mc2_tokens_capacity is not None:
+        return
+
+    ascend_config = get_ascend_config()
+    use_mega_moe = use_cann_megamoe(vllm_config)
+
+    # Shared-expert MegaMoe also handles scheduler-sized profile runs on
+    # decode-only nodes, so its symmetric buffer must cover the profile batch.
+    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or (
+        use_mega_moe and (not _is_decode_only_node(vllm_config) or ascend_config.megamoe_shared_expert_fusion)
+    )
+    max_num_tokens = _get_mc2_token_budget(
+        vllm_config, max_num_reqs, uniform_decode_query_len, use_scheduler_capacity
+    )
     tp_size = vllm_config.parallel_config.tensor_parallel_size
+
+    if getattr(ascend_config, "mega_moe_bf16_nz", False):
+        # Decode and mixed batches use the same MC2 budget as mode 0.
+        unfused_budget = _get_mc2_token_budget(
+            vllm_config, max_num_reqs, uniform_decode_query_len, ascend_config.enable_prefill_mc2
+        )
+        _unfused_mc2_tokens_capacity = min(
+            (unfused_budget + tp_size - 1) // tp_size, _MC2_TOKENS_PER_RANK_LIMIT
+        ) * tp_size
 
     # Use integer arithmetic for ceiling division.
     num_tokens_per_tp_rank = (max_num_tokens + tp_size - 1) // tp_size
@@ -303,6 +347,17 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
 
 def get_mc2_tokens_capacity():
     return _mc2_tokens_capacity
+
+
+def get_unfused_mc2_tokens_capacity():
+    if _unfused_mc2_tokens_capacity is not None:
+        return _unfused_mc2_tokens_capacity
+    return get_mc2_tokens_capacity()
+
+
+def get_mega_moe_prefill_token_capacity(vllm_config) -> int:
+    capacity = get_mc2_tokens_capacity()
+    return 0 if capacity is None else get_mc2_rank_tokens_capacity(vllm_config, capacity)
 
 
 def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
@@ -357,14 +412,17 @@ def _select_capacity_and_expert_density_moe_comm_method(
     mc2_tokens_capacity: int,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    *,
+    allow_fused: bool = True,
 ) -> MoECommType:
     # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
     # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
     # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
+    if allow_fused:
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
@@ -373,7 +431,7 @@ def _select_capacity_and_expert_density_moe_comm_method(
     if (
         num_experts_per_device <= 24
         and ep_world_size >= 16
-        and (num_tokens is None or num_tokens <= mc2_tokens_capacity)
+        and (num_tokens is None or (mc2_tokens_capacity is not None and num_tokens <= mc2_tokens_capacity))
     ):
         return MoECommType.MC2
     return MoECommType.ALLGATHER
@@ -444,6 +502,8 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    *,
+    is_pure_prefill: bool = False,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -454,6 +514,8 @@ def select_moe_comm_method(
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): The draft model's MoE quantization
             type, used on A5 to decide whether the draft can use mega moe.
+        is_pure_prefill (bool): The scheduler step contains only prefill
+            requests, or is a prefill memory-profile run.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -473,6 +535,22 @@ def select_moe_comm_method(
         moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
+    elif (
+        moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+        and getattr(get_ascend_config(), "mega_moe_bf16_nz", False)
+    ):
+        if (
+            is_pure_prefill
+            and not is_draft_model
+            and num_tokens is not None
+            and 0 < num_tokens <= get_mega_moe_prefill_token_capacity(vllm_config)
+            and use_cann_megamoe(vllm_config)
+        ):
+            moe_comm_type = MoECommType.FUSED_MC2
+        else:
+            moe_comm_type = _select_capacity_and_expert_density_moe_comm_method(
+                num_tokens, vllm_config, get_unfused_mc2_tokens_capacity(), allow_fused=False
+            )
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
             num_tokens,

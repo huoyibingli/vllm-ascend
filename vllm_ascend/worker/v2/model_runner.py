@@ -65,10 +65,13 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
+    get_mega_moe_prefill_token_capacity,
+    mrv2_prefill_batch_scope,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
+    set_mrv2_prefill_batch,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -860,7 +863,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with dp_coordination_context, mrv2_prefill_batch_scope():
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -944,14 +947,21 @@ class NPUModelRunner(GPUModelRunner):
         if sparse_cfg.enabled:
             allocate_kv_offload_topk_profile_buffers(self.get_kv_cache_spec(), self.vllm_config, sparse_cfg)
         profile_kwargs = {"randomize_inputs": randomize_inputs}
-        mc2_tokens_capacity = get_mc2_tokens_capacity()
+        profile_megamoe = getattr(self.ascend_config, "mega_moe_bf16_nz", False)
+        mc2_tokens_capacity = (
+            get_mega_moe_prefill_token_capacity(self.vllm_config)
+            if profile_megamoe
+            else get_mc2_tokens_capacity()
+        )
         global_tokens = self.max_num_tokens
         profile_tokens = get_pcp_profile_num_tokens(self.vllm_config, self.max_num_tokens, self.max_num_reqs)
         with override_mrv2_in_profile_run(True):
             if (
                 mc2_tokens_capacity is not None
                 and profile_tokens > mc2_tokens_capacity
-                and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config)
+                and select_moe_comm_method(
+                    mc2_tokens_capacity, self.vllm_config, is_pure_prefill=profile_megamoe
+                )
                 in {MoECommType.MC2, MoECommType.FUSED_MC2}
             ):
                 # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
@@ -971,6 +981,8 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if getattr(self.ascend_config, "mega_moe_bf16_nz", False) and not dummy_run and batch_state is not None:
+            set_mrv2_prefill_batch(batch_state.is_prefilling_np)
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 

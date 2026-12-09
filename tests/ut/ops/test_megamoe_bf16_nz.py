@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace as NS
 
+import numpy as np
 import pytest
 import torch
 
 from vllm_ascend import ascend_config
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -71,3 +73,51 @@ def test_nz_configuration(monkeypatch, device, mode, error):
     parallel.tensor_parallel_size = 1
     with pytest.raises(ValueError, match="TP=EP"):
         config._validate_mega_moe_bf16_nz(vc, False)
+
+
+@pytest.mark.parametrize(
+    ("ep", "tokens", "prefill", "draft", "expected"),
+    [
+        (2, 1, True, False, "FUSED_MC2"),
+        (2, 4096, True, False, "FUSED_MC2"),
+        (2, 4097, True, False, "ALLGATHER"),
+        (2, 1, False, False, "ALLGATHER"),
+        (2, 4096, False, False, "ALLGATHER"),
+        (2, 512, True, True, "ALLGATHER"),
+        (16, 64, False, False, "MC2"),
+        (16, 129, False, False, "ALLGATHER"),
+    ],
+)
+def test_bf16_nz_batch_routing(monkeypatch, ep, tokens, prefill, draft, expected):
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: NS(mega_moe_bf16_nz=True, enable_fused_mc2=1))
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: NS(world_size=ep))
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
+    monkeypatch.setattr(afc, "get_mega_moe_prefill_token_capacity", lambda _: 4096)
+    monkeypatch.setattr(afc, "get_unfused_mc2_tokens_capacity", lambda: 128)
+    vc = NS(
+        parallel_config=NS(
+            enable_expert_parallel=True,
+            world_size_across_dp=ep,
+            pipeline_parallel_size=1,
+        ),
+        model_config=NS(get_num_experts=lambda: 256),
+    )
+    method = afc.select_moe_comm_method(tokens, vc, is_draft_model=draft, is_pure_prefill=prefill)
+    assert method.name == expected
+    assert afc.use_cann_megamoe_for_batch(vc, method) is (expected == "FUSED_MC2")
+
+
+def test_prefill_scope_excludes_mixed_decode_and_dummy_batches():
+    assert not afc.is_mrv2_prefill_batch()
+    with afc.mrv2_prefill_batch_scope():
+        afc.set_mrv2_prefill_batch(np.array([True, True]))
+        assert afc.is_mrv2_prefill_batch()
+        with afc.mrv2_prefill_batch_scope():
+            assert not afc.is_mrv2_prefill_batch()
+        assert afc.is_mrv2_prefill_batch()
+        for flags in ([True, False], [False, False], []):
+            afc.set_mrv2_prefill_batch(np.array(flags, dtype=bool))
+            assert not afc.is_mrv2_prefill_batch()
+    assert not afc.is_mrv2_prefill_batch()
