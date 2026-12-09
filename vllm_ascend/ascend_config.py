@@ -507,6 +507,15 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class MegaMoeMixedPrefillConfig:
+    """Opt-in thresholds for A2 BF16 NZ MegaMoE in eager mixed batches."""
+
+    enabled: bool = Field(default=False, strict=True)
+    min_prefill_tokens: int = Field(default=4096, ge=1, strict=True)
+    max_decode_tokens: int = Field(default=32, ge=1, strict=True)
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -552,6 +561,11 @@ class AscendConfig:
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
             "mega_moe_bf16_nz": false,
+            "mega_moe_mixed_prefill": {
+                "enabled": false,
+                "min_prefill_tokens": 4096,
+                "max_decode_tokens": 32
+            },
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -701,6 +715,7 @@ class AscendConfig:
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
     mega_moe_bf16_nz: bool = Field(default=False, strict=True)
+    mega_moe_mixed_prefill: MegaMoeMixedPrefillConfig = dataclasses.field(default_factory=MegaMoeMixedPrefillConfig)
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
@@ -778,6 +793,8 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.mega_moe_mixed_prefill.enabled and not self.mega_moe_bf16_nz:
+            raise ValueError("mega_moe_mixed_prefill requires mega_moe_bf16_nz=true.")
         if self.mega_moe_bf16_nz:
             if self.enable_fused_mc2 != 2:
                 raise ValueError("mega_moe_bf16_nz requires enable_fused_mc2=2.")

@@ -949,8 +949,8 @@ class NPUPlatform(Platform):
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
             get_mc2_mask,
+            get_mrv2_eager_moe_batch_tokens,
             get_mrv2_in_profile_run,
-            is_mrv2_prefill_batch,
             select_moe_comm_method,
             use_cann_megamoe_for_batch,
         )
@@ -1006,14 +1006,16 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
-        is_pure_prefill = (
-            cudagraph_runtime_mode == CUDAGraphMode.NONE
-            and (is_mrv2_prefill_batch() or in_profile_run)
+        prefill_tokens, decode_tokens = get_mrv2_eager_moe_batch_tokens(cudagraph_runtime_mode)
+        is_pure_prefill = cudagraph_runtime_mode == CUDAGraphMode.NONE and (
+            in_profile_run or (prefill_tokens > 0 and decode_tokens == 0)
         )
         moe_comm_type = select_moe_comm_method(
             max_tokens_across_dp,
             vllm_config,
             is_pure_prefill=is_pure_prefill,
+            prefill_tokens=prefill_tokens,
+            decode_tokens=decode_tokens,
         )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 

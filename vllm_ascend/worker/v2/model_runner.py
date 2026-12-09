@@ -66,12 +66,12 @@ from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
     get_mega_moe_prefill_token_capacity,
-    mrv2_prefill_batch_scope,
+    mrv2_moe_batch_token_scope,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
-    set_mrv2_prefill_batch,
+    set_mrv2_moe_batch_tokens,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -863,7 +863,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context, mrv2_prefill_batch_scope():
+        with dp_coordination_context, mrv2_moe_batch_token_scope():
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -982,7 +982,7 @@ class NPUModelRunner(GPUModelRunner):
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if getattr(self.ascend_config, "mega_moe_bf16_nz", False) and not dummy_run and batch_state is not None:
-            set_mrv2_prefill_batch(batch_state.is_prefilling_np)
+            set_mrv2_moe_batch_tokens(batch_state.is_prefilling_np, batch_state.num_scheduled_tokens)
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 

@@ -32,7 +32,7 @@ class MoECommType(Enum):
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
-_MRV2_PURE_PREFILL: ContextVar[bool] = ContextVar("_MRV2_PURE_PREFILL", default=False)
+_MRV2_MOE_BATCH_TOKENS: ContextVar[tuple[int, int]] = ContextVar("_MRV2_MOE_BATCH_TOKENS", default=(0, 0))
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
@@ -86,23 +86,27 @@ def get_mrv2_in_profile_run() -> bool:
 
 
 @contextmanager
-def mrv2_prefill_batch_scope():
-    """Reset the request phase around each scheduler step, including dummy runs."""
-    token = _MRV2_PURE_PREFILL.set(False)
+def mrv2_moe_batch_token_scope():
+    """Scope real scheduler token counts to one MRv2 scheduler step."""
+    token = _MRV2_MOE_BATCH_TOKENS.set((0, 0))
     try:
         yield
     finally:
-        _MRV2_PURE_PREFILL.reset(token)
+        _MRV2_MOE_BATCH_TOKENS.reset(token)
 
 
-def set_mrv2_prefill_batch(is_prefilling) -> None:
-    # All flags describe real scheduled requests. Padding and dummy shapes
-    # must not supply phase information for a captured decode graph.
-    _MRV2_PURE_PREFILL.set(bool(is_prefilling.size and is_prefilling.all()))
+def set_mrv2_moe_batch_tokens(is_prefilling, num_scheduled_tokens) -> None:
+    # These arrays contain one entry per real request, before graph padding.
+    prefill_tokens = int(num_scheduled_tokens[is_prefilling].sum())
+    decode_tokens = int(num_scheduled_tokens.sum()) - prefill_tokens
+    _MRV2_MOE_BATCH_TOKENS.set((prefill_tokens, decode_tokens))
 
 
-def is_mrv2_prefill_batch() -> bool:
-    return _MRV2_PURE_PREFILL.get()
+def get_mrv2_eager_moe_batch_tokens(graph_mode: CUDAGraphMode) -> tuple[int, int]:
+    """Return (prefill, decode) token counts for an eager scheduler step."""
+    if graph_mode != CUDAGraphMode.NONE:
+        return (0, 0)
+    return _MRV2_MOE_BATCH_TOKENS.get()
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
@@ -504,6 +508,8 @@ def select_moe_comm_method(
     draft_moe_quant_type: QuantType = QuantType.NONE,
     *,
     is_pure_prefill: bool = False,
+    prefill_tokens: int = 0,
+    decode_tokens: int = 0,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -516,6 +522,8 @@ def select_moe_comm_method(
             type, used on A5 to decide whether the draft can use mega moe.
         is_pure_prefill (bool): The scheduler step contains only prefill
             requests, or is a prefill memory-profile run.
+        prefill_tokens (int): Real prefill tokens in an eager scheduler step.
+        decode_tokens (int): Real decode tokens in an eager scheduler step.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -537,10 +545,18 @@ def select_moe_comm_method(
         moe_comm_type = MoECommType.ALLGATHER
     elif (
         moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
-        and getattr(get_ascend_config(), "mega_moe_bf16_nz", False)
+        and getattr(ascend_config := get_ascend_config(), "mega_moe_bf16_nz", False)
     ):
+        mixed_cfg = ascend_config.mega_moe_mixed_prefill
+        allow_mixed_prefill = (
+            mixed_cfg.enabled
+            and prefill_tokens >= mixed_cfg.min_prefill_tokens
+            and 0 < decode_tokens <= mixed_cfg.max_decode_tokens
+            and num_tokens is not None
+            and prefill_tokens + decode_tokens <= num_tokens
+        )
         if (
-            is_pure_prefill
+            (is_pure_prefill or allow_mixed_prefill)
             and not is_draft_model
             and num_tokens is not None
             and 0 < num_tokens <= get_mega_moe_prefill_token_capacity(vllm_config)
@@ -561,13 +577,15 @@ def select_moe_comm_method(
         )
     logger.debug(
         "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
-        "is_draft_model=%s, draft_moe_quant_type=%r",
+        "is_draft_model=%s, draft_moe_quant_type=%r, prefill_tokens=%d, decode_tokens=%d",
         moe_comm_policy,
         moe_comm_type,
         num_tokens,
         mc2_tokens_capacity,
         is_draft_model,
         draft_moe_quant_type,
+        prefill_tokens,
+        decode_tokens,
     )
     return moe_comm_type
 

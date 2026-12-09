@@ -59,7 +59,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
-| `mega_moe_bf16_nz`                  | bool | `False` | Use batched BF16 FRACTAL_NZ weights for A2 MegaMoe in pure prefill and for regular GMM. Requires `enable_fused_mc2=2` and the matching custom MegaMoe package. |
+| `mega_moe_bf16_nz`                  | bool | `False` | Use batched BF16 FRACTAL_NZ weights for A2 MegaMoe in eligible prefill batches and for regular GMM. Requires `enable_fused_mc2=2` and the matching custom MegaMoe package. |
+| `mega_moe_mixed_prefill`            | object | `{"enabled":false,"min_prefill_tokens":4096,"max_decode_tokens":32}` | Opt in to MegaMoe for eager mixed prefill/decode on A2 BF16 NZ. Thresholds apply to actual scheduled tokens per batch. |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
@@ -442,10 +443,19 @@ Disable FlashComm, sequence-parallel MoE, EPLB, LoRA, speculative decoding,
 sleep mode, and weight/KV transfer. The existing MegaMoe shape and activation
 requirements apply.
 
-Pure prefill within the symmetric-buffer capacity uses MegaMoe. Decode,
-mixed prefill/decode, and oversized batches use the ordinary A2 MoE policy
-(AllGather for Qwen4 TP2/EP2). Both routes share the same expert weights.
+Pure prefill within the symmetric-buffer capacity uses MegaMoe. The ordinary
+A2 MoE policy (AllGather for Qwen4 TP2/EP2) handles decode, oversized batches,
+and mixed batches by default. Both routes share the same expert weights.
 Prefill uses eager execution. A full decode graph can still be captured.
+
+Set `mega_moe_mixed_prefill.enabled=true` to admit an eager mixed batch
+when it has at least `min_prefill_tokens` actual prefill tokens, between
+1 and `max_decode_tokens` actual decode tokens, and fits the fused input
+capacity. The defaults are 4096 and 32 as starting points for a performance
+experiment. The scheduler counts tokens before padding. The fused input
+capacity must exceed `min_prefill_tokens` for any mixed batch to qualify.
+Pure decode and captured graph batches use the ordinary route.
+Leave `mega_moe_max_tokens=0` to size the receive buffer automatically.
 
 Set `multistream_overlap_shared_expert=true` to overlap the shared expert
 MLP with routed experts on a separate NPU stream. MegaMoe is a single
@@ -461,7 +471,7 @@ Example flags for TP2 and EP2 on Qwen4-35B-A3B.
 
 ```bash
 --dtype bfloat16 --tensor-parallel-size 2 --enable-expert-parallel \
-  --additional-config '{"enable_fused_mc2":2,"mega_moe_bf16_nz":true,"multistream_overlap_shared_expert":true}'
+  --additional-config '{"enable_fused_mc2":2,"mega_moe_bf16_nz":true,"multistream_overlap_shared_expert":true,"mega_moe_mixed_prefill":{"enabled":true}}'
 ```
 
 ## GDN internal prefill checkpoints
