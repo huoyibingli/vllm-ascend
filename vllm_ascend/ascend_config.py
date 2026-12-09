@@ -937,7 +937,13 @@ class AscendConfig:
         if fallback_for_swiglu_limits:
             self.enable_fused_mc2 = 0
             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
-        if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
+        # BF16 NZ MegaMoe keeps shared experts separate from the routed op.
+        # The shared-expert runner can use its existing side-stream schedule.
+        if (
+            self.enable_fused_mc2 == 1
+            and self.multistream_overlap_shared_expert
+            and not self.mega_moe_bf16_nz
+        ):
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
                 "enable_fused_mc2 and multistream_overlap_shared_expert "

@@ -950,8 +950,9 @@ class NPUPlatform(Platform):
             _is_decode_only_node,
             get_mc2_mask,
             get_mrv2_in_profile_run,
+            is_mrv2_prefill_batch,
             select_moe_comm_method,
-            use_cann_megamoe,
+            use_cann_megamoe_for_batch,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
         from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
@@ -1005,9 +1006,14 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
+        is_pure_prefill = (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and (is_mrv2_prefill_batch() or in_profile_run)
+        )
         moe_comm_type = select_moe_comm_method(
             max_tokens_across_dp,
             vllm_config,
+            is_pure_prefill=is_pure_prefill,
         )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -1025,7 +1031,7 @@ class NPUPlatform(Platform):
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "use_mega_moe": use_cann_megamoe(vllm_config),
+            "use_mega_moe": use_cann_megamoe_for_batch(vllm_config, moe_comm_type),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
@@ -1655,6 +1661,19 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             compilation_config.cudagraph_mode,
             enforce_eager,
         )
+
+    graph_mode = compilation_config.cudagraph_mode
+    if (
+        getattr(ascend_config, "mega_moe_bf16_nz", False)
+        and graph_mode is not None
+        and graph_mode.mixed_mode() != CUDAGraphMode.NONE
+    ):
+        # Pure-prefill and mixed steps can share a token count but use different
+        # communication paths. Keep only decode captures for this feature.
+        compilation_config.cudagraph_mode = (
+            CUDAGraphMode.FULL_DECODE_ONLY if graph_mode.has_full_cudagraphs() else CUDAGraphMode.NONE
+        )
+        logger.info_once("A2 BF16 NZ MegaMoe uses eager prefill with graph mode %s.", compilation_config.cudagraph_mode)
 
     if enforce_eager:
         logger.info("Compilation disabled, using eager mode by default")
