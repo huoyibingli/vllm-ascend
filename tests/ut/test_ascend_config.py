@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import torch
 from vllm.config import DeviceConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -2098,6 +2099,41 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # The rollback forces _MEGA_MOE_SUPPORTED=False, so the fused path
         # routes to dispatch_ffn_combine instead of mega_moe.
         self.assertFalse(is_mega_moe_supported())
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A2),
+    )
+    def test_mega_moe_bf16_nz_selects_compatible_operator_package(self, _mock_profile, _mock_fix):
+        vc = VllmConfig()
+        vc.model_config.dtype = torch.bfloat16
+        vc.model_config.enable_sleep_mode = False
+        vc.model_config.get_num_experts = lambda: 256
+        vc.model_config.hf_text_config = SimpleNamespace(hidden_size=2048, moe_intermediate_size=512)
+        vc.parallel_config.world_size = 2
+        vc.parallel_config.enable_expert_parallel = True
+        vc.additional_config = {"enable_fused_mc2": 2, "mega_moe_bf16_nz": True}
+
+        for package in ("cann_ops_transformer_custom", "cann_ops_transformer", None):
+            with self.subTest(package=package):
+                clear_ascend_config()
+
+                def find_spec(name, *args, target_package=package, **kwargs):
+                    if name in ("cann_ops_transformer_custom", "cann_ops_transformer"):
+                        return object() if name == target_package else None
+                    return real_find_spec(name, *args, **kwargs)
+
+                with patch("vllm_ascend.ascend_config.importlib.util.find_spec", side_effect=find_spec):
+                    if package is None:
+                        with self.assertRaisesRegex(ValueError, "requires a CANN MegaMoe package"):
+                            init_ascend_config(vc)
+                    else:
+                        config = init_ascend_config(vc)
+                        self.assertEqual(config.mega_moe_package, package)
+                        self.assertEqual(config.enable_fused_mc2, 1)
+                        self.assertTrue(is_mega_moe_supported())
 
     @_clean_up
     @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)

@@ -285,10 +285,13 @@ class FusedMC2CommImpl(MoECommMethod):
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
-        self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        ascend_config = get_ascend_config()
+        self.enable_fused_mc2 = ascend_config.enable_fused_mc2
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
-            self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
+            self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops(
+                ascend_config.mega_moe_package
+            )
             # TODO(ZT-AIA): Different CANN versions accept a different set of
             # shared-expert kwargs, so snapshot the installed signature and drop
             # the unsupported ones at call time. Remove this ABI filter (and

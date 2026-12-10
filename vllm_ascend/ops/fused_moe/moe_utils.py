@@ -31,6 +31,7 @@ from torch.nn.functional import pad
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import CANN_MEGA_MOE_PACKAGE
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import enable_custom_op
 
@@ -166,23 +167,24 @@ def supports_cann_mega_moe_mixed_int_shared() -> bool:
     return required <= keyword_parameters
 
 
-def load_cann_mega_moe_ops():
-    ops_module = import_module("cann_ops_transformer.ops")
+def load_cann_mega_moe_ops(package: str = CANN_MEGA_MOE_PACKAGE):
+    ops_module_name = f"{package}.ops"
+    ops_module = import_module(ops_module_name)
     get_symm_buffer_for_mega_moe = ops_module.get_symm_buffer_for_mega_moe
     mega_moe = ops_module.mega_moe
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
     try:
-        comm_context = import_module("cann_ops_transformer.ops.mc2.common.comm_context")
+        comm_context = import_module(f"{ops_module_name}.mc2.common.comm_context")
     except ModuleNotFoundError as exc:
         if exc.name not in {
-            "cann_ops_transformer.ops.mc2",
-            "cann_ops_transformer.ops.mc2.common",
-            "cann_ops_transformer.ops.mc2.common.comm_context",
+            f"{ops_module_name}.mc2",
+            f"{ops_module_name}.mc2.common",
+            f"{ops_module_name}.mc2.common.comm_context",
         }:
             raise
         # Older CANN packages keep the communication extension at this path.
-        comm_context = import_module("cann_ops_transformer.ops.comm_context")
+        comm_context = import_module(f"{ops_module_name}.comm_context")
         comm_context.CommContextManager._ensure_loaded()
     else:
         comm_context.comm_context_op_builder.load()

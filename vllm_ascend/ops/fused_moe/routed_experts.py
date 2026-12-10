@@ -49,11 +49,14 @@ from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTo
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     _should_trans_nz,
     maybe_trans_nz,
     transpose_expert_weight_last_two_dims,
 )
+
+_BF16_NZ_BLOCK_SIZE = 16
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -107,8 +110,13 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def process_weights_after_loading(self, layer):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
+        ascend_config = get_ascend_config()
+        if ascend_config.mega_moe_bf16_nz:
+            self._prepare_mega_moe_bf16_nz_weights(layer)
+            return
+
         # Keep expert-aware loaders attached for later online weight updates.
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        enable_fused_mc2 = ascend_config.enable_fused_mc2
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
@@ -123,35 +131,70 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 # Preserve the storage used by captured graphs across direct reloads.
                 replace_parameter(layer, name, transposed)
 
-        # TODO: Current dispatch_ffn_combine/mega_moe fusion operator ONLY supports NZ format.
-        # Therefore, we must cast weights to NZ when fusion is enabled.
-        # Once the underlying dispatch_ffn_combine/mega_moe operator is updated to support
-        # ND format (or other formats), remove this specific 'if' check and the forced
-        # npu_format_cast. At that point, the operator should be able to handle weights
-        # in their native format without explicit casting here.
         if enable_fused_mc2:
             use_megamoe = use_cann_megamoe(get_current_vllm_config())
             if not use_megamoe:
+                # dispatch_ffn_combine expects batched NZ weights.
                 layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
                 layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
-            if use_megamoe:
-                if use_megamoe and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-                    logger.warning_once(
-                        "Unquantized MoE weights are not supported by the A5 mega moe "
-                        "(FUSED_MC2) operator. Falling back to the original MoE "
-                        "computation for this layer."
-                    )
-                    layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
-                    layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
-                else:
-                    layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-                    layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
-                    del layer.w13_weight
-                    del layer.w2_weight
-                    torch.npu.empty_cache()
+            elif get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+                logger.warning_once(
+                    "Unquantized MoE weights are not supported by the A5 mega moe "
+                    "(FUSED_MC2) operator. Falling back to the original MoE "
+                    "computation for this layer."
+                )
+                layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+            else:
+                # The legacy non-quantized MegaMoe path takes one ND tensor per expert.
+                layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
+                layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
+                del layer.w13_weight
+                del layer.w2_weight
+                torch.npu.empty_cache()
         else:
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+
+    def _prepare_mega_moe_bf16_nz_weights(self, layer) -> None:
+        activation = getattr(layer.activation, "value", layer.activation)
+        if getattr(layer, "swigluoai_uninterleave", False):
+            activation = "swigluoai_uninterleave"
+        if (
+            self.moe.has_bias
+            or layer.apply_router_weight_on_input
+            or activation not in ("silu", "swigluoai_uninterleave", "situ")
+        ):
+            raise ValueError(
+                "MegaMoe BF16 NZ requires supported gated experts without bias or input-side routing weights."
+            )
+
+        packed_weights = []
+        for weight in (layer.w13_weight.data, layer.w2_weight.data):
+            if weight.dtype != torch.bfloat16 or weight.ndim != 3:
+                raise ValueError("MegaMoe BF16 NZ requires 3D BF16 expert weights.")
+            fmt = torch_npu.get_npu_format(weight)
+            if fmt in (0, ACL_FORMAT_FRACTAL_ND):
+                weight = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight))
+                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+            if (
+                torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ
+                or weight.storage_offset() != 0
+                or not weight.is_contiguous()
+                or any(dim <= 0 or dim % _BF16_NZ_BLOCK_SIZE for dim in weight.shape[1:])
+            ):
+                raise ValueError(
+                    "MegaMoe BF16 NZ requires complete FRACTAL_NZ weights with 16-aligned matrix dimensions."
+                )
+            packed_weights.append(weight)
+
+        w13, w2 = packed_weights
+        if w13.shape[0] != w2.shape[0] or w13.shape[1] != w2.shape[2] or w13.shape[2] != 2 * w2.shape[1]:
+            raise ValueError("MegaMoe BF16 NZ expects matching W13 [E, H, 2I] and W2 [E, I, H] weights.")
+
+        # Both MegaMoe and ordinary GMM read the same registered parameters.
+        layer.w13_weight.data = w13
+        layer.w2_weight.data = w2
 
     def apply(
         self,
@@ -189,16 +232,15 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         """Normalized weight payload for the FUSED_MC2 comm path."""
         w13_weight_list = getattr(layer, "w13_weight_list", None)
         w2_weight_list = getattr(layer, "w2_weight_list", None)
+        # A batched weight is one TensorList element, regardless of the expert count.
+        w1 = w13_weight_list if isinstance(w13_weight_list, list) else [layer.w13_weight]
+        w2 = w2_weight_list if isinstance(w2_weight_list, list) else [layer.w2_weight]
         if _EXTRA_CTX.use_mega_moe:
-            w1 = w13_weight_list if isinstance(w13_weight_list, list) else [layer.w13_weight]
-            w2 = w2_weight_list if isinstance(w2_weight_list, list) else [layer.w2_weight]
             w1_scale = None
             w2_scale = None
             w1_scale_bias = None
             w2_scale_bias = None
         else:
-            w1 = w13_weight_list if isinstance(w13_weight_list, list) else [layer.w13_weight]
-            w2 = w2_weight_list if isinstance(w2_weight_list, list) else [layer.w2_weight]
             w1_scale = [torch.tensor([], dtype=torch.int64)]
             w2_scale = [torch.tensor([], dtype=torch.int64)]
             w1_scale_bias = [torch.tensor([], dtype=torch.float32)]

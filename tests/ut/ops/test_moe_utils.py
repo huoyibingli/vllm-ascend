@@ -79,6 +79,19 @@ class TestSwigluScaleHelpers(unittest.TestCase):
 
 
 class TestMegaMoeLoading(unittest.TestCase):
+    def test_loads_mega_moe_and_communicator_from_the_custom_package(self):
+        package = "cann_ops_transformer_custom"
+        ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
+        comm = SimpleNamespace(comm_context_op_builder=MagicMock())
+        with patch("vllm_ascend.ops.fused_moe.moe_utils.import_module", side_effect=[ops, comm]) as import_module:
+            self.assertEqual(load_cann_mega_moe_ops(package), (ops.get_symm_buffer_for_mega_moe, ops.mega_moe))
+
+        self.assertEqual(
+            [call.args[0] for call in import_module.call_args_list],
+            [f"{package}.ops", f"{package}.ops.mc2.common.comm_context"],
+        )
+        comm.comm_context_op_builder.load.assert_called_once_with()
+
     def test_preloads_current_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())

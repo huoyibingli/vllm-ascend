@@ -15,6 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -203,7 +204,7 @@ def test_process_weights_after_loading_uses_version_specific_layout(
     layer.w2_weight.weight_loader = w2_loader
     original_w13 = layer.w13_weight.detach().clone()
     original_w2 = layer.w2_weight.detach().clone()
-    ascend_config = SimpleNamespace(enable_fused_mc2=False)
+    ascend_config = SimpleNamespace(enable_fused_mc2=False, mega_moe_bf16_nz=False)
 
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(routed_experts_module, "maybe_trans_nz", lambda weight: weight)
@@ -235,7 +236,7 @@ def test_process_weights_after_loading_keeps_nd_storage_for_captured_graphs(
     """
     method = _build_unquantized_method()
     layer = _build_weight_layer()
-    ascend_config = SimpleNamespace(enable_fused_mc2=False)
+    ascend_config = SimpleNamespace(enable_fused_mc2=False, mega_moe_bf16_nz=False)
 
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(routed_experts_module, "maybe_trans_nz", lambda weight: weight)
@@ -264,7 +265,7 @@ def test_process_weights_after_loading_uses_new_storage_before_non_fused_nz_cast
     layer.w13_weight.data = layer.w13_weight.data.to(torch.bfloat16)
     layer.w2_weight.data = layer.w2_weight.data.to(torch.bfloat16)
     checkpoint_weights = (layer.w13_weight.data, layer.w2_weight.data)
-    ascend_config = SimpleNamespace(enable_fused_mc2=0, weight_nz_mode=2)
+    ascend_config = SimpleNamespace(enable_fused_mc2=0, mega_moe_bf16_nz=False, weight_nz_mode=2)
 
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(ascend_utils, "get_ascend_config", lambda: ascend_config)
@@ -286,6 +287,52 @@ def test_process_weights_after_loading_uses_new_storage_before_non_fused_nz_cast
         assert target_format == ascend_utils.ACL_FORMAT_FRACTAL_NZ
         assert weight.data_ptr() != checkpoint_weight.data_ptr()
         torch.testing.assert_close(weight, checkpoint_weight.transpose(1, 2))
+
+
+def test_mega_moe_bf16_nz_shares_loaded_weights_with_gmm(monkeypatch):
+    method = _build_unquantized_method()
+    layer = SimpleNamespace(
+        w13_weight=nn.Parameter(torch.randn(2, 32, 48, dtype=torch.bfloat16)),
+        w2_weight=nn.Parameter(torch.randn(2, 48, 16, dtype=torch.bfloat16)),
+        apply_router_weight_on_input=False,
+        activation=MoEActivation.SILU,
+    )
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    expected_w13 = w13.transpose(1, 2).contiguous()
+    expected_w2 = w2.transpose(1, 2).contiguous()
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(mega_moe_bf16_nz=True))
+    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", SimpleNamespace(use_mega_moe=True))
+    monkeypatch.setattr(
+        AscendUnquantizedFusedMoEMethod.__mro__[2],
+        "process_weights_after_loading",
+        lambda self, layer: None,
+        raising=False,
+    )
+    formats = {}
+
+    def cast_to_nz(weight, fmt):
+        packed = weight.clone()
+        formats[packed.data_ptr()] = fmt
+        return packed
+
+    format_cast = MagicMock(side_effect=cast_to_nz)
+    monkeypatch.setattr(ascend_utils.torch_npu, "npu_format_cast", format_cast)
+    monkeypatch.setattr(ascend_utils.torch_npu, "get_npu_format", lambda weight: formats.get(weight.data_ptr(), 2))
+
+    method.process_weights_after_loading(layer)
+    addresses = (w13.data_ptr(), w2.data_ptr())
+    method.process_weights_after_loading(layer)
+
+    assert format_cast.call_count == 2
+    assert (w13.data_ptr(), w2.data_ptr()) == addresses
+    torch.testing.assert_close(w13, expected_w13)
+    torch.testing.assert_close(w2, expected_w2)
+    weights = method.get_fused_mc2_weights(layer)
+    gmm_w13, gmm_w2 = method.get_mlp_weights(layer)
+    assert len(weights.w1) == len(weights.w2) == 1
+    assert weights.w1[0] is w13 is gmm_w13
+    assert weights.w2[0] is w2 is gmm_w2
+    assert weights.w1_scale is weights.w2_scale is weights.w1_scale_bias is weights.w2_scale_bias is None
 
 
 @pytest.mark.parametrize("moe_comm_type", [MoECommType.ALLGATHER, MoECommType.FUSED_MC2])
