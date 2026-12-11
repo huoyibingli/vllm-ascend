@@ -90,6 +90,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Control the Triton TLA GDN prefill kernel path on supported hardware (A2 Qwen4).
+    # "1": force enable for eligible GDN layers, "0": force disable, None: opt-in models only.
+    "VLLM_ASCEND_ENABLE_TLA_GDN_PREFILL": lambda: os.getenv("VLLM_ASCEND_ENABLE_TLA_GDN_PREFILL", None),
+    # Override AICore (Cube core) count used by the TLA GDN prefill scheduler.
+    "VLLM_ASCEND_TLA_GDN_CUBE_CORES": lambda: os.getenv("VLLM_ASCEND_TLA_GDN_CUBE_CORES", None),
 }
 
 # end-env-vars-definition

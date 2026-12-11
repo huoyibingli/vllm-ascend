@@ -145,6 +145,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
+                layer.linear_attn.use_tla_gdn_prefill = True
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 

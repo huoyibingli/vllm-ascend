@@ -1089,6 +1089,59 @@ class BaseDeviceAdaptor:
         return output, final_state
 
     @staticmethod
+    def tla_gdn_prefill(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        scale: float,
+        prebuilt_meta,
+        *,
+        g_head_major: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the Triton TLA chunkwise GDN prefill kernel (A2 Qwen4 path)."""
+        from vllm_ascend.ops.triton.gdn.tla_gdn_prefill import tla_chunk_gated_delta_rule
+
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            q_in, k_in, v_in = head_first_qkv
+            head_first = True
+        else:
+            q_in, k_in, v_in = (x.contiguous() for x in (q, k, v))
+            head_first = False
+
+        cu_seqlens = prebuilt_meta.cu_seqlens_host
+        keep_meta = prebuilt_meta.keep_meta
+        initial_state_kern = initial_state.contiguous()
+        if keep_meta is not None:
+            cu_seqlens = prebuilt_meta.cu_seqlens_kern
+            initial_state_kern = initial_state_kern[keep_meta]
+
+        output, final_state = tla_chunk_gated_delta_rule(
+            q_in,
+            k_in,
+            v_in,
+            g,
+            beta,
+            initial_state=initial_state_kern,
+            cu_seqlens=cu_seqlens,
+            scale=scale,
+            output_final_state=True,
+            use_qk_l2norm=True,
+            state_v_first=True,
+            head_first=head_first,
+            g_head_major=g_head_major,
+        )
+        assert final_state is not None
+        if keep_meta is not None:
+            full_final_state = initial_state.to(final_state.dtype).clone()
+            full_final_state[keep_meta] = final_state
+            final_state = full_final_state
+        return output, final_state
+
+    @staticmethod
     def fused_gdn_gating(
         A_log: torch.Tensor,
         a: torch.Tensor,

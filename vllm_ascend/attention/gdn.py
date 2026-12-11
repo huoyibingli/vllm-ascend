@@ -83,6 +83,33 @@ def _get_fla_gdn_prefill_op():
     return chunk_gated_delta_rule_fwd
 
 
+@lru_cache(maxsize=1)
+def _is_tla_gdn_prefill_runtime_available() -> bool:
+    from vllm_ascend.ops.triton.gdn.tla_gdn_prefill import is_tla_gdn_available
+
+    return is_tla_gdn_available()
+
+
+def _should_use_tla_gdn_prefill(layer: nn.Module) -> bool:
+    """Return whether ``layer`` should dispatch prefill to the TLA GDN kernel."""
+    if not get_current_hardware_profile().supports(HardwareCapability.TLA_GDN_PREFILL):
+        return False
+    if not _is_tla_gdn_prefill_runtime_available():
+        return False
+    if getattr(layer, "head_k_dim", None) != 128 or getattr(layer, "head_v_dim", None) != 128:
+        return False
+    from vllm_ascend import envs as ascend_envs
+
+    env_flag = ascend_envs.VLLM_ASCEND_ENABLE_TLA_GDN_PREFILL
+    if env_flag is not None and env_flag.strip():
+        val = env_flag.strip()
+        if val == "0":
+            return False
+        if val == "1":
+            return True
+    return bool(getattr(layer, "use_tla_gdn_prefill", False))
+
+
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
     """Return the convolution module owning the base weight.
 
@@ -456,6 +483,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @classmethod
     def _supports_host_metadata_prefill(cls) -> bool:
         """Whether an available fused prefill path only needs host metadata."""
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.TLA_GDN_PREFILL)
+            and _is_tla_gdn_prefill_runtime_available()
+        ):
+            return True
         use_fla_gdn_prefill = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
         if use_fla_gdn_prefill and _get_fla_gdn_prefill_op() is not None:
             return True
@@ -1174,28 +1206,34 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
+            use_tla_gdn_prefill = supports_fused_prefill and _should_use_tla_gdn_prefill(self)
+            use_fla_gdn_prefill = (
+                not use_tla_gdn_prefill
+                and supports_fused_prefill
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            use_chunk32 = (
+                not use_tla_gdn_prefill
+                and fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                 self.A_log,
                 a_non_spec.contiguous(),
                 b_non_spec.contiguous(),
                 self.dt_bias,
-                # Official FLA accepts BTH gates even with BNSD Q/K/V.
-                # Chunk32 applies sigmoid internally, independently of layout.
-                output_head_major=False,
+                # TLA prefill consumes contiguous BHS gates directly, avoiding
+                # a transpose. Official FLA accepts BTH gates even with BNSD Q/K/V.
+                output_head_major=use_tla_gdn_prefill,
                 output_raw_beta=use_chunk32,
             )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
             use_fused_chunk = (
-                fla_gdn_prefill_op is None
+                not use_tla_gdn_prefill
+                and fla_gdn_prefill_op is None
                 and supports_fused_prefill
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
@@ -1216,6 +1254,28 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state,
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+            elif use_tla_gdn_prefill:
+                initial_state = gather_ssm_states(
+                    ssm_state,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                )
+                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.tla_gdn_prefill(
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    initial_state=initial_state,
+                    scale=key_non_spec.shape[-1] ** -0.5,
+                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                    g_head_major=True,
+                )
+                scatter_ssm_states_(
+                    ssm_state,
+                    prefill_state_indices,
+                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                )
             elif fla_gdn_prefill_op is not None:
                 initial_state = gather_ssm_states(
                     ssm_state,
