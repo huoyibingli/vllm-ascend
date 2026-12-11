@@ -72,7 +72,7 @@ class HardwareCapability(Enum):
     SCATTER_ND_FP8_CACHE_STORE = auto()
     # Allow the CANN MegaMoe fused-MC2 path when its model, EP, and config checks pass.
     CANN_MEGAMOE = auto()
-    # Accept a single batched BF16 FRACTAL_NZ tensor per routed expert weight list.
+    # Accept BF16 FRACTAL_NZ matrices in the routed expert weight lists.
     CANN_MEGAMOE_BF16_NZ = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()

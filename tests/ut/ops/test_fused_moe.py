@@ -289,11 +289,12 @@ def test_process_weights_after_loading_uses_new_storage_before_non_fused_nz_cast
         torch.testing.assert_close(weight, checkpoint_weight.transpose(1, 2))
 
 
-def test_mega_moe_bf16_nz_shares_loaded_weights_with_gmm(monkeypatch):
+@pytest.mark.parametrize("num_experts", (1, 2))
+def test_mega_moe_bf16_nz_shares_loaded_weights_with_gmm(monkeypatch, num_experts):
     method = _build_unquantized_method()
     layer = SimpleNamespace(
-        w13_weight=nn.Parameter(torch.randn(2, 32, 48, dtype=torch.bfloat16)),
-        w2_weight=nn.Parameter(torch.randn(2, 48, 16, dtype=torch.bfloat16)),
+        w13_weight=nn.Parameter(torch.randn(num_experts, 32, 48, dtype=torch.bfloat16)),
+        w2_weight=nn.Parameter(torch.randn(num_experts, 48, 16, dtype=torch.bfloat16)),
         apply_router_weight_on_input=False,
         activation=MoEActivation.SILU,
     )
@@ -311,6 +312,9 @@ def test_mega_moe_bf16_nz_shares_loaded_weights_with_gmm(monkeypatch):
     formats = {}
 
     def cast_to_nz(weight, fmt):
+        assert weight.ndim == 2
+        assert weight.storage_offset() == 0
+        assert weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()
         packed = weight.clone()
         formats[packed.data_ptr()] = fmt
         return packed
@@ -320,19 +324,44 @@ def test_mega_moe_bf16_nz_shares_loaded_weights_with_gmm(monkeypatch):
     monkeypatch.setattr(ascend_utils.torch_npu, "get_npu_format", lambda weight: formats.get(weight.data_ptr(), 2))
 
     method.process_weights_after_loading(layer)
-    addresses = (w13.data_ptr(), w2.data_ptr())
+    weights = method.get_fused_mc2_weights(layer)
     method.process_weights_after_loading(layer)
 
-    assert format_cast.call_count == 2
-    assert (w13.data_ptr(), w2.data_ptr()) == addresses
-    torch.testing.assert_close(w13, expected_w13)
-    torch.testing.assert_close(w2, expected_w2)
-    weights = method.get_fused_mc2_weights(layer)
+    assert format_cast.call_count == 2 * num_experts
+    assert not hasattr(layer, "w13_weight")
+    assert not hasattr(layer, "w2_weight")
     gmm_w13, gmm_w2 = method.get_mlp_weights(layer)
-    assert len(weights.w1) == len(weights.w2) == 1
-    assert weights.w1[0] is w13 is gmm_w13
-    assert weights.w2[0] is w2 is gmm_w2
+    assert len(weights.w1) == len(weights.w2) == num_experts
+    assert weights.w1 is gmm_w13
+    assert weights.w2 is gmm_w2
+    for packed, expected in ((gmm_w13, expected_w13), (gmm_w2, expected_w2)):
+        for expert, matrix in zip(packed, expected.unbind(0)):
+            assert expert.ndim == 2
+            assert formats[expert.data_ptr()] == ascend_utils.ACL_FORMAT_FRACTAL_NZ
+            torch.testing.assert_close(expert, matrix)
     assert weights.w1_scale is weights.w2_scale is weights.w1_scale_bias is weights.w2_scale_bias is None
+
+    gmm = MagicMock(return_value=[torch.empty(num_experts, 32, dtype=torch.bfloat16)])
+    monkeypatch.setattr(ascend_utils.torch_npu, "npu_grouped_matmul", gmm)
+    mlp_input = SimpleNamespace(
+        layer=layer,
+        need_trans=False,
+        hidden_states=torch.empty(num_experts, 48, dtype=torch.bfloat16),
+        group_list=torch.ones(num_experts, dtype=torch.int64),
+        group_list_type=1,
+        lora_context=None,
+    )
+    method.apply_gmm1(mlp_input)
+    method.apply_gmm2(mlp_input, torch.empty(num_experts, 16, dtype=torch.bfloat16), None)
+    for index, expert_weights in enumerate((weights.w1, weights.w2)):
+        kwargs = gmm.call_args_list[index].kwargs
+        assert kwargs["weight"] is expert_weights
+        if num_experts == 1:
+            assert kwargs["group_type"] == -1 and kwargs["split_item"] == 0
+            assert "group_list" not in kwargs
+        else:
+            assert kwargs["group_type"] == 0 and kwargs["split_item"] == 2
+            assert kwargs["group_list"] is mlp_input.group_list
 
 
 @pytest.mark.parametrize("moe_comm_type", [MoECommType.ALLGATHER, MoECommType.FUSED_MC2])

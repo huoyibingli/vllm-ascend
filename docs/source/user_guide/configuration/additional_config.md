@@ -67,7 +67,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
 | `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
-| `mega_moe_bf16_nz`                  | bool | `False` | Use batched BF16 FRACTAL_NZ routed expert weights with CANN MegaMoe on Ascend A2 (910B). Requires `enable_fused_mc2=2` and the matching operator and Torch adapter. The routed expert weights are packed at load time and shared with ordinary grouped matmul, independently of `weight_nz_mode`. |
+| `mega_moe_bf16_nz`                  | bool | `False` | Use per-expert BF16 FRACTAL_NZ routed expert weights with CANN MegaMoe on Ascend A2 (910B). Requires `enable_fused_mc2=2` and the matching operator and Torch adapter. The routed expert weights are packed at load time and shared with ordinary grouped matmul, independently of `weight_nz_mode`. |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
@@ -90,9 +90,10 @@ Use static expert weights and keep EPLB, LoRA, speculative decoding, sleep mode,
 RL mode, and online weight transfer disabled. Shared experts run separately.
 
 Install the MegaMoe operator binaries and Torch adapter from the same build with
-910B batched BF16 NZ support. When `cann_ops_transformer_custom` is installed, this
+910B support for per-expert BF16 NZ weights. When `cann_ops_transformer_custom` is installed, this
 option uses that package. Otherwise it uses `cann_ops_transformer`, which must
-provide the same support.
+provide the same support. Each operator weight list contains one 2D matrix per
+local expert, with shapes `[H, 2I]` for gate/up and `[I, H]` for down projection.
 
 ```bash
 --dtype bfloat16 --tensor-parallel-size 2 --enable-expert-parallel \

@@ -157,6 +157,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
 
     def _prepare_mega_moe_bf16_nz_weights(self, layer) -> None:
+        if hasattr(layer, "w13_weight_list") and hasattr(layer, "w2_weight_list"):
+            return
+
         activation = getattr(layer.activation, "value", layer.activation)
         if getattr(layer, "swigluoai_uninterleave", False):
             activation = "swigluoai_uninterleave"
@@ -169,32 +172,34 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 "MegaMoe BF16 NZ requires supported gated experts without bias or input-side routing weights."
             )
 
-        packed_weights = []
+        nd_weights = []
         for weight in (layer.w13_weight.data, layer.w2_weight.data):
             if weight.dtype != torch.bfloat16 or weight.ndim != 3:
-                raise ValueError("MegaMoe BF16 NZ requires 3D BF16 expert weights.")
+                raise ValueError("MegaMoe BF16 NZ requires 3D BF16 source weights.")
             fmt = torch_npu.get_npu_format(weight)
             if fmt in (0, ACL_FORMAT_FRACTAL_ND):
                 weight = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight))
-                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
-            if (
-                torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ
-                or weight.storage_offset() != 0
-                or not weight.is_contiguous()
-                or any(dim <= 0 or dim % _BF16_NZ_BLOCK_SIZE for dim in weight.shape[1:])
-            ):
-                raise ValueError(
-                    "MegaMoe BF16 NZ requires complete FRACTAL_NZ weights with 16-aligned matrix dimensions."
-                )
-            packed_weights.append(weight)
+            elif fmt == ACL_FORMAT_FRACTAL_NZ:
+                # Already packed in runtime axis order. Convert before unbinding.
+                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
+            else:
+                raise ValueError("MegaMoe BF16 NZ requires ND or FRACTAL_NZ source weights.")
+            if any(dim <= 0 or dim % _BF16_NZ_BLOCK_SIZE for dim in weight.shape[1:]):
+                raise ValueError("MegaMoe BF16 NZ requires expert matrix dimensions aligned to 16.")
+            nd_weights.append(weight)
 
-        w13, w2 = packed_weights
-        if w13.shape[0] != w2.shape[0] or w13.shape[1] != w2.shape[2] or w13.shape[2] != 2 * w2.shape[1]:
-            raise ValueError("MegaMoe BF16 NZ expects matching W13 [E, H, 2I] and W2 [E, I, H] weights.")
+        w13, w2 = nd_weights
+        if not w13.shape[0] or w13.shape[0] != w2.shape[0] or w13.shape[1:] != (w2.shape[2], 2 * w2.shape[1]):
+            raise ValueError("MegaMoe BF16 NZ expects matching W13 [E, H, 2I] and W2 [E, I, H] source weights.")
 
-        # Both MegaMoe and ordinary GMM read the same registered parameters.
-        layer.w13_weight.data = w13
-        layer.w2_weight.data = w2
+        # A clone gives each ND expert its own base shape for the format cast.
+        # Both consumers reuse these owning 2D NZ tensors for the life of the layer.
+        w13_list = [torch_npu.npu_format_cast(expert.clone(), ACL_FORMAT_FRACTAL_NZ) for expert in w13.unbind(0)]
+        w2_list = [torch_npu.npu_format_cast(expert.clone(), ACL_FORMAT_FRACTAL_NZ) for expert in w2.unbind(0)]
+        layer.w13_weight_list = w13_list
+        layer.w2_weight_list = w2_list
+        del layer.w13_weight
+        del layer.w2_weight
 
     def apply(
         self,
@@ -232,7 +237,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         """Normalized weight payload for the FUSED_MC2 comm path."""
         w13_weight_list = getattr(layer, "w13_weight_list", None)
         w2_weight_list = getattr(layer, "w2_weight_list", None)
-        # A batched weight is one TensorList element, regardless of the expert count.
+        # Reuse the expert lists when the weights were packed separately.
         w1 = w13_weight_list if isinstance(w13_weight_list, list) else [layer.w13_weight]
         w2 = w2_weight_list if isinstance(w2_weight_list, list) else [layer.w2_weight]
         if _EXTRA_CTX.use_mega_moe:
@@ -268,6 +273,24 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             return [w.transpose(1, 2) for w in weight]
         return weight.transpose(1, 2)
 
+    @staticmethod
+    def _grouped_matmul(hidden_states, weight, bias, mlp_compute_input: MoEMlpComputeInput):
+        weights = weight if isinstance(weight, list) else [weight]
+        # A2's M-split GMM interprets a one-entry weight list as a 3D tensor.
+        if isinstance(weight, list) and len(weights) == 1 and get_ascend_config().mega_moe_bf16_nz:
+            return torch_npu.npu_grouped_matmul(
+                x=[hidden_states], weight=weights, split_item=0, group_type=-1
+            )[0]
+        return torch_npu.npu_grouped_matmul(
+            x=[hidden_states],
+            weight=weights,
+            bias=[bias.to(dtype=torch.float32)] if bias is not None else None,
+            split_item=2,
+            group_list_type=mlp_compute_input.group_list_type,
+            group_type=0,
+            group_list=mlp_compute_input.group_list,
+        )[0]
+
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         layer = mlp_compute_input.layer
         assert layer is not None
@@ -275,15 +298,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         w1 = self._maybe_transpose(w1, mlp_compute_input.need_trans)
         hidden_states = mlp_compute_input.hidden_states
         w1_bias = layer.w13_bias if self.moe.has_bias else None
-        gate_up_out = torch_npu.npu_grouped_matmul(
-            x=[hidden_states],
-            weight=w1 if isinstance(w1, list) else [w1],
-            bias=[w1_bias.to(dtype=torch.float32)] if w1_bias is not None else None,
-            split_item=2,
-            group_list_type=mlp_compute_input.group_list_type,
-            group_type=0,
-            group_list=mlp_compute_input.group_list,
-        )[0]
+        gate_up_out = self._grouped_matmul(hidden_states, w1, w1_bias, mlp_compute_input)
 
         # MoE LoRA: only attempt injection when an adapter wraps this layer and
         # the comm method provided routing metadata in lora_context.
@@ -338,15 +353,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         w2 = self._maybe_transpose(w2, mlp_compute_input.need_trans)
         w2_bias = layer.w2_bias if self.moe.has_bias else None
         silu_out = hidden_states
-        hidden_states = torch_npu.npu_grouped_matmul(
-            x=[hidden_states],
-            weight=w2 if isinstance(w2, list) else [w2],
-            bias=[w2_bias.to(dtype=torch.float32)] if w2_bias is not None else None,
-            split_item=2,
-            group_list_type=mlp_compute_input.group_list_type,
-            group_type=0,
-            group_list=mlp_compute_input.group_list,
-        )[0]
+        hidden_states = self._grouped_matmul(hidden_states, w2, w2_bias, mlp_compute_input)
 
         # LoRA w2 delta: applied to the down-proj output, with the activation
         # output as the lora_a input.

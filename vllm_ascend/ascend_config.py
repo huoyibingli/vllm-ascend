@@ -1132,7 +1132,7 @@ class AscendConfig:
         if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_BF16_NZ):
             raise ValueError("mega_moe_bf16_nz requires Ascend A2 (910B).")
         if not self._megamoe_supported:
-            raise ValueError("mega_moe_bf16_nz requires a CANN MegaMoe package with batched BF16 NZ support.")
+            raise ValueError("mega_moe_bf16_nz requires a CANN MegaMoe package with per-expert BF16 NZ support.")
         if self.enable_fused_mc2 != 1:
             raise ValueError("mega_moe_bf16_nz requires a model and configuration eligible for MegaMoe.")
 
