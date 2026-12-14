@@ -12,1155 +12,288 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""A2-compatible Triton-Ascend chunk-64 WY Gated Delta Net (GDN) prefill kernel.
 
-"""Gated Delta Net (GDN) chunkwise prefill kernels implemented with Triton TLA.
+Preserves the 2-stage fused WY algorithm (fused prepare + fused state/output
+recurrence without intermediate H or v_new GM round-trips) while using only
+standard Triton-Ascend (``@triton.jit`` / ``tl.*``) primitives that compile and
+run cleanly on Atlas A2 (DAV_2201 / Ascend910B, 192 KB UB per AIV).
 
-Extends the core chunk-64 TLA WY-formulation kernels with full inference
-capabilities required by vLLM-Ascend:
-- Shared GQA K heads (`Q` and `K` both use `HQ` heads, `V`/`g`/`beta` use `HV`
-  heads with `HV % HQ == 0`), avoiding K head expansion copies.
-- Non-zero ``initial_state`` support for chunked prefill and prefix-cache hits.
-- Variable-length packed batches (``cu_seqlens``), arbitrary sequence lengths
-  (non-64-aligned tails zero-padded mathematically without altering state or
-  outputs), and odd chunk-count handling.
-- Optional Q/K L2 normalization and V-first/K-first recurrent state layout
-  adaptation.
-- Dynamic AICore (Cube core) scheduling without hardcoding a single SoC's core
-  count, and runtime runtime-int loop bounds so one compilation covers all
-  sequence lengths.
+Supported inference features:
+- Shared GQA K-heads (``Q`` and ``K`` have ``HQ`` heads, ``V``/``g``/``beta``
+  have ``HV`` heads, ``HV % HQ == 0``) without K expansion copies.
+- Non-zero ``initial_state`` (chunked prefill & prefix cache hits).
+- Arbitrary sequence lengths (no 64-alignment or even-chunk-count restriction).
+- Multi-sequence varlen (``cu_seqlens``) via chunk-64 bucketing and empty
+  segment preservation.
+- Optional Q/K L2 normalization and V-first / K-first state orientation.
 """
 
-from collections import defaultdict
+from __future__ import annotations
+
 import os
-from typing import Sequence
+from collections import defaultdict
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
-try:
-    import triton
-    from triton import language as tl
-    from triton.language.extra import tla as t
-
-    # Some TLA wheels expose standard Triton constructs only through tl.
-    for _name in ("constexpr", "program_id", "range", "static_range"):
-        if not hasattr(t, _name):
-            setattr(t, _name, getattr(tl, _name))
-    HAS_TLA = True
-except ImportError:
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
-    t = None  # type: ignore[assignment]
-    HAS_TLA = False
-
-try:
-    from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd as _fla_l2norm_fwd
-except ImportError:
-    _fla_l2norm_fwd = None
+# Exported for backward compatibility with callers checking HAS_TLA.
+HAS_TLA = bool(HAS_TRITON)
 
 _CHUNK_SIZE = 64
 _HEAD_DIM = 128
-_DEFAULT_CUBE_CORES = 24
+_DEFAULT_A2_CUBE_CORES = 24
 
 
 def is_tla_gdn_available() -> bool:
-    """Return whether the Triton TLA runtime required by this kernel is importable."""
+    """Return True when the A2-compatible Triton-Ascend GDN prefill runtime is available."""
     return HAS_TLA
 
 
-def get_tla_cube_cores(default: int = _DEFAULT_CUBE_CORES) -> int:
-    """Resolve the number of AICores (Cube cores) for TLA grid sizing."""
+def get_tla_cube_cores() -> int:
+    """Detect the active device's AICore count (with env override)."""
     override = os.environ.get("VLLM_ASCEND_TLA_GDN_CUBE_CORES")
     if override is not None and override.strip():
-        cores = int(override.strip())
-        if cores > 0:
-            return cores
-    try:
-        from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
-
-        init_device_properties_triton()
-        cores = int(get_aicore_num())
-        if cores > 0:
-            return cores
-    except Exception:
-        pass
-    return default
-
-
-def _apply_qk_l2norm(x: torch.Tensor) -> torch.Tensor:
-    """Apply last-dim L2 normalization to Q or K."""
-    if _fla_l2norm_fwd is not None and x.device.type != "cpu":
-        return _fla_l2norm_fwd(x.contiguous())
-    return F.normalize(x.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+        val = int(override.strip())
+        if val > 0:
+            return val
+    if HAS_TRITON and hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            props = triton.runtime.driver.active.utils.get_device_properties(torch.npu.current_device())
+            num_aicore = int(props.get("num_aicore", 0))
+            if num_aicore > 0:
+                return num_aicore
+        except Exception:
+            pass
+    return _DEFAULT_A2_CUBE_CORES
 
 
-if HAS_TLA:
+def _padded_seq_len(seq_len: int, batch: int = 1, kv_heads: int = 1) -> int:
+    """Round ``seq_len`` up to a positive multiple of 64 for varlen bucketing."""
+    del batch, kv_heads
+    if seq_len <= 0:
+        return _CHUNK_SIZE
+    return ((seq_len + _CHUNK_SIZE - 1) // _CHUNK_SIZE) * _CHUNK_SIZE
 
-    @t.jit
-    def _prepare_all(
-        Q,
-        K,
-        G,
-        Beta,
-        A,
-        GC,
-        QKD,
-        W,
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["S", "NUM_CHUNKS", "scale"])
+    def _prepare_wy_chunk64_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        g_in_ptr,
+        beta_in_ptr,
+        G_out_ptr,
+        W_out_ptr,
+        U_out_ptr,
+        QKD_out_ptr,
         S,
-        HQ: t.constexpr,
-        HV: t.constexpr,
-        TOTAL,
-        CORES,
-        STORE_A: t.constexpr,
+        NUM_CHUNKS,
+        scale,
+        HQ: tl.constexpr,
+        HV: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
     ):
-        g = t.alloc((64,), t.float32)
-        beta = t.alloc((64,), t.float32)
-        gc = t.alloc((64,), t.float32)
-        k_weights = t.alloc((64,), t.float32)
-        kk = t.alloc((64, 64), t.float32)
-        coefficients = t.alloc((64, 72), t.float32)
-        qk = t.alloc((64, 64), t.float32)
-        inv = t.alloc((64, 64), t.float32)
-        invb = t.alloc((64, 64), t.bfloat16)
-        qkb = t.alloc((64, 64), t.bfloat16)
-        k = t.alloc((64, 128), t.bfloat16)
-        al = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-        kbl = t.alloc((16, 4, 16, 16), t.bfloat16, space="l1")
-        ac = t.alloc((8, 4, 16, 16), t.float32, space="l0c")
-        af = t.reshape(al, (8, 1024))
-        kbf = t.reshape(kbl, (16, 1024))
+        """Stage 1: Fused chunk-64 cumsum, Q@K^T decay, (I+L)^-1 inverse, W and U.
 
-        ap = t.alloc((4, 65 * 16), t.bfloat16)
-        kp = t.alloc((8, 65 * 16), t.bfloat16)
-        dotk = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-        dotqk = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-        dotacc = t.alloc((4, 4, 16, 16), t.float32, space="l0c")
-        # Flags 2 and 3 protect the raw KKT/QKT buffers. Flags 0 and 1
-        # protect the packed L1 operands of the W product.
-        # Schedule chunk-major across heads. Q and K both have HQ heads and
-        # are shared across contiguous groups of (HV // HQ) V heads.
-        num_chunks = S // 64
-        heads = TOTAL // num_chunks
-        group_size: t.constexpr = HV // HQ
-        first_pair = t.program_id(0)
-        with t.scope.cube():
-            t.sync.barrier(t.sync.PIPE.ALL)
-            for half in t.static_range(2):
-                djob_index = first_pair * 2 + half
-                djob = (djob_index % heads) * num_chunks + djob_index // heads
-                dbh = djob // num_chunks
-                dchunk = djob % num_chunks
-                dqh = (dbh // HV) * HQ + (dbh % HV) // group_size
-                if half == 0 or (dbh % HV) % group_size == 0:
-                    t.load_gm_to_l1(t.view(K + dqh * S * 128 + dchunk * 8192, (64, 128)), dotk)
-                    t.load_gm_to_l1(t.view(Q + dqh * S * 128 + dchunk * 8192, (64, 128)), dotqk)
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.cube.mmad(dotk, dotk, dotacc, transpose_b=True, clear_accum=True)
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.copy_l0c_to_ub(
-                    dotacc,
-                    kk,
-                    t.FixpipeL0C2UBParams(
-                        dma_mode=t.FixpipeDMAMode.NZ2ND,
-                        sub_block_idx=(
-                            t.FixpipeSubBlock.SUB_BLOCK_0 if half == 0 else t.FixpipeSubBlock.SUB_BLOCK_1
-                        ),
-                    ),
-                )
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.cube.mmad(dotqk, dotk, dotacc, transpose_b=True, clear_accum=True)
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.copy_l0c_to_ub(
-                    dotacc,
-                    qk,
-                    t.FixpipeL0C2UBParams(
-                        dma_mode=t.FixpipeDMAMode.NZ2ND,
-                        sub_block_idx=(
-                            t.FixpipeSubBlock.SUB_BLOCK_0 if half == 0 else t.FixpipeSubBlock.SUB_BLOCK_1
-                        ),
-                    ),
-                )
-                t.sync.barrier(t.sync.PIPE.ALL)
-            t.sync.block_set_flag(t.sync.MODE.BLOCK, t.sync.PIPE.F, 2)
-        for pair in t.range(first_pair, TOTAL // 2, CORES):
-            with t.scope.vector():
-                t.sync.barrier(t.sync.PIPE.ALL)
-                sub = t.sub_block_id()
-                job_index = pair * 2 + sub
-                job = (job_index % heads) * num_chunks + job_index // heads
-                bh = job // num_chunks
-                chunk = job % num_chunks
-                qh = (bh // HV) * HQ + (bh % HV) // group_size
-                off = job * 64
-                t.load_gm_to_ub(t.view(G + off, (64,)), g)
-                t.load_gm_to_ub(t.view(Beta + off, (64,)), beta)
-                t.load_gm_to_ub(t.view(K + qh * S * 128 + chunk * 8192, (64, 128)), k)
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.sync.block_wait_flag(t.sync.MODE.BLOCK, t.sync.PIPE.S, 2)
-                with t.scope.simd():
-                    accum = t.simd.vdup(0.0, t.float32)
-                    for i in t.range(64):
-                        accum = t.simd.vadd(accum, t.simd.vlds(g[i], dist="BRC_B32"))
-                        t.simd.vsts(gc[i], accum, dist="ONEPT_B32")
-                    t.simd.membar("VST_VLD")
-                    allg = t.simd.vlds(gc[0])
-                    idx = t.simd.vci(0)
-                    zero = t.simd.vdup(0.0, t.float32)
-                    for i in t.range(64):
-                        gi = t.simd.vlds(gc[i], dist="BRC_B32")
-                        bi = t.simd.vlds(beta[i], dist="BRC_B32")
-                        decay = t.simd.vexp(t.simd.vsub(gi, allg))
-                        neg = t.simd.vneg(t.simd.vmul(t.simd.vmul(t.simd.vlds(kk[i, 0]), bi), decay))
-                        row = t.simd.vsel(t.simd.vcmps(idx, i, op=t.simd.CMP.LT), neg, zero)
-                        # Save raw -L separately: the inverse uses FP32 row substitution.
-                        t.simd.vsts(coefficients[i, 0], row)
-                        qrow = t.simd.vmul(t.simd.vlds(qk[i, 0]), decay)
-                        qrow = t.simd.vsel(t.simd.vcmps(idx, i, op=t.simd.CMP.LE), qrow, zero)
-                        cast = t.simd.vcvt(qrow, t.bfloat16, round=t.simd.ROUND.A)
-                        t.simd.vsts(qkb[i, 0], cast, dist="PK_B32")
-                    t.simd.membar("VST_VLD")
-                t.sync.barrier(t.sync.PIPE.ALL)
-                # The dot buffers can now be reused on the Cube. The inverse reads coefficients.
-                t.sync.block_set_flag(t.sync.MODE.BLOCK, t.sync.PIPE.MTE3, 3)
-                with t.scope.simd():
-                    allg = t.simd.vlds(gc[0])
-                    idx = t.simd.vci(0)
-                    zero = t.simd.vdup(0.0, t.float32)
-                    one = t.simd.vdup(1.0, t.float32)
-                    for block in t.range(64 // 4):
-                        r0 = zero
-                        r1 = zero
-                        r2 = zero
-                        r3 = zero
-                        for j in t.range(block * 4):
-                            prev = t.simd.vlds(inv[j, 0])
-                            factor = t.simd.vlds(coefficients[block * 4 + 0, j], dist="BRC_B32")
-                            r0 = t.simd.vmula(r0, factor, prev)
-                            factor = t.simd.vlds(coefficients[block * 4 + 1, j], dist="BRC_B32")
-                            r1 = t.simd.vmula(r1, factor, prev)
-                            factor = t.simd.vlds(coefficients[block * 4 + 2, j], dist="BRC_B32")
-                            r2 = t.simd.vmula(r2, factor, prev)
-                            factor = t.simd.vlds(coefficients[block * 4 + 3, j], dist="BRC_B32")
-                            r3 = t.simd.vmula(r3, factor, prev)
-                        r0 = t.simd.vadd(r0, t.simd.vsel(t.simd.vcmps(idx, block * 4 + 0, op=t.simd.CMP.EQ), one, zero))
-                        factor = t.simd.vlds(coefficients[block * 4 + 1, block * 4 + 0], dist="BRC_B32")
-                        r1 = t.simd.vmula(r1, factor, r0)
-                        r1 = t.simd.vadd(r1, t.simd.vsel(t.simd.vcmps(idx, block * 4 + 1, op=t.simd.CMP.EQ), one, zero))
-                        factor = t.simd.vlds(coefficients[block * 4 + 2, block * 4 + 0], dist="BRC_B32")
-                        r2 = t.simd.vmula(r2, factor, r0)
-                        factor = t.simd.vlds(coefficients[block * 4 + 2, block * 4 + 1], dist="BRC_B32")
-                        r2 = t.simd.vmula(r2, factor, r1)
-                        r2 = t.simd.vadd(r2, t.simd.vsel(t.simd.vcmps(idx, block * 4 + 2, op=t.simd.CMP.EQ), one, zero))
-                        factor = t.simd.vlds(coefficients[block * 4 + 3, block * 4 + 0], dist="BRC_B32")
-                        r3 = t.simd.vmula(r3, factor, r0)
-                        factor = t.simd.vlds(coefficients[block * 4 + 3, block * 4 + 1], dist="BRC_B32")
-                        r3 = t.simd.vmula(r3, factor, r1)
-                        factor = t.simd.vlds(coefficients[block * 4 + 3, block * 4 + 2], dist="BRC_B32")
-                        r3 = t.simd.vmula(r3, factor, r2)
-                        r3 = t.simd.vadd(r3, t.simd.vsel(t.simd.vcmps(idx, block * 4 + 3, op=t.simd.CMP.EQ), one, zero))
-                        t.simd.vsts(inv[block * 4 + 0, 0], r0)
-                        t.simd.vsts(invb[block * 4 + 0, 0], t.simd.vcvt(r0, t.bfloat16, round=t.simd.ROUND.A), dist="PK_B32")
-                        t.simd.vsts(inv[block * 4 + 1, 0], r1)
-                        t.simd.vsts(invb[block * 4 + 1, 0], t.simd.vcvt(r1, t.bfloat16, round=t.simd.ROUND.A), dist="PK_B32")
-                        t.simd.vsts(inv[block * 4 + 2, 0], r2)
-                        t.simd.vsts(invb[block * 4 + 2, 0], t.simd.vcvt(r2, t.bfloat16, round=t.simd.ROUND.A), dist="PK_B32")
-                        t.simd.vsts(inv[block * 4 + 3, 0], r3)
-                        t.simd.vsts(invb[block * 4 + 3, 0], t.simd.vcvt(r3, t.bfloat16, round=t.simd.ROUND.A), dist="PK_B32")
-                        t.simd.membar("VST_VLD")
-                    beta_vec = t.simd.vlds(beta[0])
-                    key_weights = t.simd.vmul(beta_vec, t.simd.vexp(allg))
-                    t.simd.vsts(k_weights[0], key_weights)
-                    t.simd.membar("VST_VLD")
-                    for i in t.range(64):
-                        kw = t.simd.vlds(k_weights[i], dist="BRC_B32")
-                        k0 = t.simd.vextf(t.simd.vlds(k[i, 0], dist="UNPK_B16"), t.float32)
-                        k1 = t.simd.vextf(t.simd.vlds(k[i, 64], dist="UNPK_B16"), t.float32)
-                        packed_1, unused_1 = t.simd.vdintlv(
-                            t.simd.vcvt(t.simd.vmul(k0, kw), t.bfloat16, round=t.simd.ROUND.A),
-                            t.simd.vcvt(t.simd.vmul(k1, kw), t.bfloat16, round=t.simd.ROUND.A),
-                        )
-                        t.simd.vsstb(packed_1, kp[0, i * 16], 65 * 16)
-                t.sync.barrier(t.sync.PIPE.ALL)
-                if STORE_A:
-                    t.store_ub_to_gm(invb, t.view(A + job * 4096, (64, 64)))
-                t.store_ub_to_gm(qkb, t.view(QKD + job * 4096, (64, 64)))
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.store_ub_to_gm(gc, t.view(GC + off, (64,)))
-                t.sync.barrier(t.sync.PIPE.ALL)
-                with t.scope.simd():
-                    for r in t.range(64):
-                        av_sparse = t.simd.vlds(invb[r, 0], dist="UNPK_B16")
-                        av, av_unused = t.simd.vdintlv(av_sparse, t.simd.vdup(0.0, t.bfloat16))
-                        t.simd.vsstb(av, ap[0, r * 16], 65 * 16, mask=t.simd.pset(16, t.simd.PAT.VL64))
-                t.sync.barrier(t.sync.PIPE.ALL)
-                if pair != first_pair:
-                    t.sync.block_wait_flag(t.sync.MODE.BLOCK, t.sync.PIPE.S, 1)
-                t.copy_ub_to_l1(
-                    t.subview(ap, offsets=(0, 0), sizes=(4, 1024)),
-                    t.subview(af, offsets=(sub * 4, 0), sizes=(4, 1024)),
-                )
-                t.copy_ub_to_l1(
-                    t.subview(kp, offsets=(0, 0), sizes=(8, 1024)),
-                    t.subview(kbf, offsets=(sub * 8, 0), sizes=(8, 1024)),
-                )
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.sync.block_set_flag(t.sync.MODE.BLOCK, t.sync.PIPE.MTE3, 0)
-            with t.scope.cube():
-                t.sync.barrier(t.sync.PIPE.ALL)
-                t.sync.block_wait_flag(t.sync.MODE.BLOCK, t.sync.PIPE.S, 3)
-                if pair + CORES < TOTAL // 2:
-                    t.sync.barrier(t.sync.PIPE.ALL)
-                    for half in t.static_range(2):
-                        djob_index = (pair + CORES) * 2 + half
-                        djob = (djob_index % heads) * num_chunks + djob_index // heads
-                        dbh = djob // num_chunks
-                        dchunk = djob % num_chunks
-                        dqh = (dbh // HV) * HQ + (dbh % HV) // group_size
-                        if half == 0 or (dbh % HV) % group_size == 0:
-                            t.load_gm_to_l1(t.view(K + dqh * S * 128 + dchunk * 8192, (64, 128)), dotk)
-                            t.load_gm_to_l1(t.view(Q + dqh * S * 128 + dchunk * 8192, (64, 128)), dotqk)
-                        t.sync.barrier(t.sync.PIPE.ALL)
-                        t.cube.mmad(dotk, dotk, dotacc, transpose_b=True, clear_accum=True)
-                        t.sync.barrier(t.sync.PIPE.ALL)
-                        t.copy_l0c_to_ub(
-                            dotacc,
-                            kk,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                sub_block_idx=(
-                                    t.FixpipeSubBlock.SUB_BLOCK_0 if half == 0 else t.FixpipeSubBlock.SUB_BLOCK_1
-                                ),
-                            ),
-                        )
-                        t.sync.barrier(t.sync.PIPE.ALL)
-                        t.cube.mmad(dotqk, dotk, dotacc, transpose_b=True, clear_accum=True)
-                        t.sync.barrier(t.sync.PIPE.ALL)
-                        t.copy_l0c_to_ub(
-                            dotacc,
-                            qk,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                sub_block_idx=(
-                                    t.FixpipeSubBlock.SUB_BLOCK_0 if half == 0 else t.FixpipeSubBlock.SUB_BLOCK_1
-                                ),
-                            ),
-                        )
-                        t.sync.barrier(t.sync.PIPE.ALL)
-                    t.sync.block_set_flag(t.sync.MODE.BLOCK, t.sync.PIPE.F, 2)
-                t.sync.block_wait_flag(t.sync.MODE.BLOCK, t.sync.PIPE.S, 0)
-                for half in t.range(2):
-                    job_index = pair * 2 + half
-                    job = (job_index % heads) * num_chunks + job_index // heads
-                    aa = t.subview(al, offsets=(half * 4, 0, 0, 0), sizes=(4, 4, 16, 16))
-                    kkb = t.subview(kbl, offsets=(half * 8, 0, 0, 0), sizes=(8, 4, 16, 16))
-                    t.cube.mmad(aa, kkb, ac, clear_accum=True)
-                    t.sync.barrier(t.sync.PIPE.ALL)
-                    t.store_l0c_to_gm(
-                        ac,
-                        t.view(W + job * 8192, (64, 128)),
-                        t.FixpipeL0C2GMParams(
-                            dma_mode=t.FixpipeDMAMode.NZ2ND,
-                            pre_quant=t.FixpipePreQuantMode.F322BF16,
-                        ),
-                    )
-                    t.sync.barrier(t.sync.PIPE.ALL)
-                t.sync.block_set_flag(t.sync.MODE.BLOCK, t.sync.PIPE.F, 1)
-        with t.scope.vector():
-            # Drain the last L1-release flag. There is no next pair to consume it.
-            t.sync.block_wait_flag(t.sync.MODE.BLOCK, t.sync.PIPE.S, 1)
+        Grid: ``(B * HV, NUM_CHUNKS)``.
+        Peak UB stays well under Atlas A2's 192 KB per-AIV limit by tiling the
+        128-dim head into two 64-col halves for K/Q/V/W/U and computing
+        ``(I + L)^-1`` via exact 6-step recursive block inversion on Cube.
+        """
+        bh = tl.program_id(0).to(tl.int32)
+        c = tl.program_id(1).to(tl.int32)
 
-    @t.jit
-    def _state_output(
-        Q,
-        K,
-        V,
-        Beta,
-        A,
-        QKD,
-        W,
-        U,
-        KD,
-        GC,
-        H0,
-        HT,
-        O,
+        b = bh // HV
+        hv = bh % HV
+        hq = hv // GROUP_SIZE
+        qbh = b * HQ + hq
+
+        s_i64 = S.to(tl.int64)
+        q_base = qbh.to(tl.int64) * s_i64 * 128
+        v_base = bh.to(tl.int64) * s_i64 * 128
+        g_base = bh.to(tl.int64) * s_i64
+        qkd_base = (bh.to(tl.int64) * NUM_CHUNKS.to(tl.int64) + c.to(tl.int64)) * 4096
+
+        offs_r = tl.arange(0, 64).to(tl.int32)
+        offs_c = tl.arange(0, 64).to(tl.int32)
+        offs_t = c * 64 + offs_r
+        mask_t = offs_t < S
+        offs_t_i64 = offs_t.to(tl.int64)
+
+        # 1) Chunk-local gate cumsum G and beta.
+        g_val = tl.load(g_in_ptr + g_base + offs_t_i64, mask=mask_t, other=0.0).to(tl.float32)
+        beta_val = tl.load(beta_in_ptr + g_base + offs_t_i64, mask=mask_t, other=0.0).to(tl.float32)
+        G = tl.cumsum(g_val, axis=0)
+        tl.store(G_out_ptr + g_base + offs_t_i64, G, mask=mask_t)
+
+        diff_g = G[:, None] - G[None, :]
+        mask_le = offs_r[:, None] >= offs_c[None, :]
+        mask_gt = offs_r[:, None] > offs_c[None, :]
+
+        # 2) Load K and Q in two 64-col halves to keep UB compact.
+        offs_d_lo = tl.arange(0, 64).to(tl.int64)
+        offs_d_hi = offs_d_lo + 64
+        row_off_128 = offs_t_i64[:, None] * 128
+        mask_row = mask_t[:, None]
+
+        k_lo = tl.load(K_ptr + q_base + row_off_128 + offs_d_lo[None, :], mask=mask_row, other=0.0)
+        k_hi = tl.load(K_ptr + q_base + row_off_128 + offs_d_hi[None, :], mask=mask_row, other=0.0)
+        q_lo = tl.load(Q_ptr + q_base + row_off_128 + offs_d_lo[None, :], mask=mask_row, other=0.0)
+        q_hi = tl.load(Q_ptr + q_base + row_off_128 + offs_d_hi[None, :], mask=mask_row, other=0.0)
+
+        # 3) Local causal attention weights QKD = tril(Q @ K^T * exp(G_i - G_j)) * scale.
+        qkt = tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi))
+        decay_le = tl.where(mask_le, tl.exp(tl.where(mask_le, diff_g, 0.0)), 0.0)
+        qkd = (qkt * decay_le * scale).to(tl.bfloat16)
+        qkd_offs = offs_r.to(tl.int64)[:, None] * 64 + offs_c.to(tl.int64)[None, :]
+        tl.store(QKD_out_ptr + qkd_base + qkd_offs, qkd)
+
+        # 4) Strictly lower-triangular L = tril_strict(K @ K^T * beta_i * exp(G_i - G_j)).
+        kkt = tl.dot(k_lo, tl.trans(k_lo)) + tl.dot(k_hi, tl.trans(k_hi))
+        decay_gt = tl.where(mask_gt, tl.exp(tl.where(mask_gt, diff_g, 0.0)), 0.0)
+        L = tl.where(mask_gt, kkt * beta_val[:, None] * decay_gt, 0.0)
+
+        # 5) Exact 6-step recursive block inversion A = (I + L)^-1 in FP32.
+        #    Every step doubles the inverted diagonal block size (1->2->4->8->16->32->64)
+        #    using exact Schur complement: A_{21} = -A_{22} @ L_{21} @ A_{11}.
+        A = tl.where(offs_r[:, None] == offs_c[None, :], 1.0, 0.0)
+        mask_b1 = (offs_r[:, None] == offs_c[None, :] + 1) & ((offs_c[None, :] & 1) == 0)
+        A = tl.where(mask_b1, -L, A)
+
+        for shift in tl.static_range(1, 6):
+            r_blk = offs_r[:, None] >> shift
+            c_blk = offs_c[None, :] >> shift
+            mask_off = (r_blk == c_blk + 1) & ((c_blk & 1) == 0)
+            M21 = tl.where(mask_off, L, 0.0)
+            tmp = tl.dot(A, M21, input_precision="ieee")
+            A = A - tl.dot(tmp, A, input_precision="ieee")
+
+        A_bf16 = A.to(tl.bfloat16)
+
+        # 6) Compute W = A @ (K * (beta * exp(G))[:, None]) in two 64-col halves.
+        w_scale = beta_val * tl.exp(G)
+        k_lo_s = (k_lo.to(tl.float32) * w_scale[:, None]).to(tl.bfloat16)
+        w_lo = tl.dot(A_bf16, k_lo_s).to(tl.bfloat16)
+        tl.store(W_out_ptr + v_base + row_off_128 + offs_d_lo[None, :], w_lo, mask=mask_row)
+
+        k_hi_s = (k_hi.to(tl.float32) * w_scale[:, None]).to(tl.bfloat16)
+        w_hi = tl.dot(A_bf16, k_hi_s).to(tl.bfloat16)
+        tl.store(W_out_ptr + v_base + row_off_128 + offs_d_hi[None, :], w_hi, mask=mask_row)
+
+        # 7) Compute U = A @ (V * beta[:, None]) in two 64-col halves.
+        v_lo = tl.load(V_ptr + v_base + row_off_128 + offs_d_lo[None, :], mask=mask_row, other=0.0)
+        u_lo = tl.dot(A_bf16, (v_lo.to(tl.float32) * beta_val[:, None]).to(tl.bfloat16)).to(tl.bfloat16)
+        tl.store(U_out_ptr + v_base + row_off_128 + offs_d_lo[None, :], u_lo, mask=mask_row)
+
+        v_hi = tl.load(V_ptr + v_base + row_off_128 + offs_d_hi[None, :], mask=mask_row, other=0.0)
+        u_hi = tl.dot(A_bf16, (v_hi.to(tl.float32) * beta_val[:, None]).to(tl.bfloat16)).to(tl.bfloat16)
+        tl.store(U_out_ptr + v_base + row_off_128 + offs_d_hi[None, :], u_hi, mask=mask_row)
+
+    @triton.jit(do_not_specialize=["S", "NUM_CHUNKS", "scale"])
+    def _state_output_a2_kernel(
+        Q_ptr,
+        K_ptr,
+        G_ptr,
+        W_ptr,
+        U_ptr,
+        QKD_ptr,
+        H0_ptr,
+        OUT_ptr,
+        HT_ptr,
         S,
-        HQ: t.constexpr,
-        HV: t.constexpr,
-        SCALE: t.constexpr,
-        TOTAL,
-        CORES,
-        STORE_KD: t.constexpr,
-        USE_INITIAL_STATE: t.constexpr,
+        NUM_CHUNKS,
+        scale,
+        HQ: tl.constexpr,
+        HV: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        USE_INITIAL_STATE: tl.constexpr,
+        STORE_FINAL_STATE: tl.constexpr,
     ):
-        num_chunks = S // 64
-        group_size: t.constexpr = HV // HQ
-        for head_pair in t.range(t.program_id(0), TOTAL // 2, CORES):
-            bh_a = head_pair * 2
-            bh_b = bh_a + 1
-            qh_a = (bh_a // HV) * HQ + (bh_a % HV) // group_size
-            qh_b = (bh_b // HV) * HQ + (bh_b % HV) // group_size
-            prod_a = t.alloc((32, 128), t.float32)
-            prod_b = t.alloc((32, 128), t.float32)
-            local = t.alloc((32, 128), t.float32)
-            out = t.alloc((32, 128), t.bfloat16)
-            qkdl = t.alloc((4, 4, 16, 16), t.bfloat16, space="l1")
-            h_l1_a = t.alloc((8, 8, 16, 16), t.bfloat16, space="l1")
-            h_l1_b = t.alloc((8, 8, 16, 16), t.bfloat16, space="l1")
-            vn_l1 = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            hflat_a = t.reshape(h_l1_a, (8, 2048))
-            hflat_b = t.reshape(h_l1_b, (8, 2048))
-            vnflat = t.reshape(vn_l1, (8, 1024))
-            # Each AIV owns half the state rows, and half the token rows of Vnew.
-            state_a = t.alloc((64, 128), t.float32)
-            state_b = t.alloc((64, 128), t.float32)
-            packed_h = t.alloc((8, 64 * 16 + 16), t.bfloat16)
-            wh = t.alloc((32, 128), t.float32)
-            upd = t.alloc((64, 128), t.float32)
-            u = t.alloc((32, 128), t.bfloat16)
-            packed_v = t.alloc((8, 32 * 16 + 16), t.bfloat16)
-            gates_a = t.alloc((64,), t.float32)
-            output_decay_a = t.alloc((64,), t.float32)
-            gates_b = t.alloc((64,), t.float32)
-            output_decay_b = t.alloc((64,), t.float32)
-            wq_l1 = t.alloc((8, 8, 16, 16), t.bfloat16, space="l1")
-            wq_l0c = t.alloc((8, 8, 16, 16), t.float32, space="l0c")
-            wl = t.subview(wq_l1, offsets=(0, 0, 0, 0), sizes=(8, 4, 16, 16))
-            ql = t.subview(wq_l1, offsets=(0, 4, 0, 0), sizes=(8, 4, 16, 16))
-            wh_l0c = t.subview(wq_l0c, offsets=(0, 0, 0, 0), sizes=(8, 4, 16, 16))
-            qh_l0c = t.subview(wq_l0c, offsets=(0, 4, 0, 0), sizes=(8, 4, 16, 16))
-            kl_a = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            kl_b = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            key_tile = t.alloc((32, 128), t.bfloat16)
-            kd_weights = t.alloc((64,), t.float32)
-            kd_packed = t.alloc((8, 33 * 16), t.bfloat16)
-            kd_flat_a = t.reshape(kl_a, (8, 1024))
-            kd_flat_b = t.reshape(kl_b, (8, 1024))
-            if STORE_KD:
-                kd_nd = key_tile
-            v_tile = t.alloc((32, 128), t.bfloat16)
-            beta_half = t.alloc((32,), t.float32)
-            v_packed = t.alloc((8, 33 * 16), t.bfloat16)
-            v_beta_l1 = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            v_beta_flat = t.reshape(v_beta_l1, (8, 1024))
-            inverse_l1 = t.alloc((4, 4, 16, 16), t.bfloat16, space="l1")
-            u_acc = t.alloc((8, 4, 16, 16), t.float32, space="l0c")
-            wc = t.alloc((8, 4, 16, 16), t.float32, space="l0c")
-            hc = t.alloc((8, 8, 16, 16), t.float32, space="l0c")
-            with t.scope.vector():
-                if USE_INITIAL_STATE:
-                    sub = t.sub_block_id()
-                    t.load_gm_to_ub(t.view(H0 + bh_a * 16384 + sub * 8192, (64, 128)), state_a)
-                    t.load_gm_to_ub(t.view(H0 + bh_b * 16384 + sub * 8192, (64, 128)), state_b)
-                else:
-                    t.fill(state_a, 0.0)
-                    t.fill(state_b, 0.0)
-            for chunk in t.range(num_chunks):
-                for tick in t.pipeline(1):
-                    with triton.language.extra.tla.scope.vector.task("state_input_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(GC + job * 64, (64,)), gates_a)
-                        if chunk == 0:
-                            if USE_INITIAL_STATE:
-                                with t.scope.simd():
-                                    for r in t.range(64):
-                                        lo = t.simd.vlds(state_a[r, 0])
-                                        hi = t.simd.vlds(state_a[r, 64])
-                                        init_h, unused = t.simd.vdintlv(
-                                            t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                            t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                        )
-                                        t.simd.vsstb(init_h, packed_h[0, r * 16], 65 * 16)
-                            else:
-                                t.fill(packed_h, 0)
-                            t.copy_ub_to_l1(
-                                t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                                t.subview(hflat_a, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                            )
-                    with triton.language.extra.tla.scope.vector.task("gated_key_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(K + qh_a * S * 128 + chunk * 8192 + sub * 4096, (32, 128)), key_tile)
-                        t.load_gm_to_ub(t.view(V + job * 8192 + sub * 4096, (32, 128)), v_tile)
-                        t.load_gm_to_ub(t.view(Beta + job * 64 + sub * 32, (32,)), beta_half)
-                        with t.scope.simd():
-                            last = t.simd.vlds(gates_a[63], dist="BRC_B32")
-                            prefix = t.simd.vlds(gates_a[0])
-                            t.simd.vsts(kd_weights[0], t.simd.vexp(t.simd.vsub(last, prefix)))
-                            t.simd.vsts(output_decay_a[0], t.simd.vexp(prefix))
-                            t.simd.membar("VST_VLD")
-                            for row in t.range(32):
-                                factor = t.simd.vlds(kd_weights[sub * 32 + row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(key_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(key_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, kd_packed[0, row * 16], 33 * 16)
-                                if STORE_KD:
-                                    t.simd.vsts(kd_nd[row, 0], packed)
-                                beta = t.simd.vlds(beta_half[row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(v_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(v_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, v_packed[0, row * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(v_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(v_beta_flat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        t.copy_ub_to_l1(
-                            t.subview(kd_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(kd_flat_a, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        if STORE_KD:
-                            t.store_ub_to_gm(kd_nd, t.view(KD + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.cube.task("state_products_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(W + job * 8192, (64, 128)), wl)
-                        t.load_gm_to_l1(t.view(Q + qh_a * S * 128 + chunk * 8192, (64, 128)), ql)
-                        t.load_gm_to_l1(t.view(QKD + job * 4096, (64, 64)), qkdl)
-                        t.cube.mmad(wq_l1, h_l1_a, wq_l0c, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wh_l0c,
-                            wh,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        t.copy_l0c_to_ub(
-                            qh_l0c,
-                            prod_a,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("produce_u_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(A + job * 4096, (64, 64)), inverse_l1)
-                        t.cube.mmad(inverse_l1, v_beta_l1, u_acc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            u_acc,
-                            u,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        if STORE_KD:
-                            t.store_l0c_to_gm(
-                                u_acc,
-                                t.view(U + job * 8192, (64, 128)),
-                                t.FixpipeL0C2GMParams(
-                                    dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                    pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                ),
-                            )
-                    with triton.language.extra.tla.scope.vector.task("state_input_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(GC + job * 64, (64,)), gates_b)
-                        if chunk == 0:
-                            if USE_INITIAL_STATE:
-                                with t.scope.simd():
-                                    for r in t.range(64):
-                                        lo = t.simd.vlds(state_b[r, 0])
-                                        hi = t.simd.vlds(state_b[r, 64])
-                                        init_h, unused = t.simd.vdintlv(
-                                            t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                            t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                        )
-                                        t.simd.vsstb(init_h, packed_h[0, r * 16], 65 * 16)
-                            else:
-                                t.fill(packed_h, 0)
-                            t.copy_ub_to_l1(
-                                t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                                t.subview(hflat_b, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                            )
-                    with triton.language.extra.tla.scope.vector.task("value_residual_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                lo = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 0], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 0]),
-                                )
-                                hi = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 64], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 64]),
-                                )
-                                packed_5, unused_5 = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed_5, packed_v[0, r * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(packed_v, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(vnflat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("local_output_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        t.cube.mmad(qkdl, vn_l1, wc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wc,
-                            local,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.vector.task("gated_key_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(K + qh_b * S * 128 + chunk * 8192 + sub * 4096, (32, 128)), key_tile)
-                        t.load_gm_to_ub(t.view(V + job * 8192 + sub * 4096, (32, 128)), v_tile)
-                        t.load_gm_to_ub(t.view(Beta + job * 64 + sub * 32, (32,)), beta_half)
-                        with t.scope.simd():
-                            last = t.simd.vlds(gates_b[63], dist="BRC_B32")
-                            prefix = t.simd.vlds(gates_b[0])
-                            t.simd.vsts(kd_weights[0], t.simd.vexp(t.simd.vsub(last, prefix)))
-                            t.simd.vsts(output_decay_b[0], t.simd.vexp(prefix))
-                            t.simd.membar("VST_VLD")
-                            for row in t.range(32):
-                                factor = t.simd.vlds(kd_weights[sub * 32 + row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(key_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(key_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, kd_packed[0, row * 16], 33 * 16)
-                                if STORE_KD:
-                                    t.simd.vsts(kd_nd[row, 0], packed)
-                                beta = t.simd.vlds(beta_half[row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(v_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(v_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, v_packed[0, row * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(v_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(v_beta_flat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        t.copy_ub_to_l1(
-                            t.subview(kd_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(kd_flat_b, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        if STORE_KD:
-                            t.store_ub_to_gm(kd_nd, t.view(KD + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.cube.task("state_products_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(W + job * 8192, (64, 128)), wl)
-                        t.load_gm_to_l1(t.view(Q + qh_b * S * 128 + chunk * 8192, (64, 128)), ql)
-                        t.load_gm_to_l1(t.view(QKD + job * 4096, (64, 64)), qkdl)
-                        t.cube.mmad(wq_l1, h_l1_b, wq_l0c, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wh_l0c,
-                            wh,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        t.copy_l0c_to_ub(
-                            qh_l0c,
-                            prod_b,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("produce_u_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(A + job * 4096, (64, 64)), inverse_l1)
-                        t.cube.mmad(inverse_l1, v_beta_l1, u_acc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            u_acc,
-                            u,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        if STORE_KD:
-                            t.store_l0c_to_gm(
-                                u_acc,
-                                t.view(U + job * 8192, (64, 128)),
-                                t.FixpipeL0C2GMParams(
-                                    dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                    pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                ),
-                            )
-                    with triton.language.extra.tla.scope.cube.task("state_delta_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        t.cube.mmad(kl_a, vn_l1, hc, transpose_a=True, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            hc,
-                            upd,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.vector.task("value_residual_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                lo = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 0], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 0]),
-                                )
-                                hi = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 64], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 64]),
-                                )
-                                packed_5, unused_5 = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed_5, packed_v[0, r * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(packed_v, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(vnflat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                    with triton.language.extra.tla.scope.vector.task("emit_output_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                decay = t.simd.vlds(output_decay_a[sub * 32 + r], dist="BRC_B32")
-                                lo = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod_a[r, 0]), decay), t.simd.vlds(local[r, 0])),
-                                    SCALE,
-                                )
-                                hi = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod_a[r, 64]), decay), t.simd.vlds(local[r, 64])),
-                                    SCALE,
-                                )
-                                packed_out, unused_out = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsts(out[r, 0], packed_out)
-                        t.store_ub_to_gm(out, t.view(O + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.vector.task("advance_state_a", stage=0):
-                        job = bh_a * num_chunks + chunk
-                        with t.scope.simd():
-                            decay = t.simd.vlds(output_decay_a[63], dist="BRC_B32")
-                            for r in t.range(64):
-                                lo = t.simd.vadd(t.simd.vmul(t.simd.vlds(state_a[r, 0]), decay), t.simd.vlds(upd[r, 0]))
-                                hi = t.simd.vadd(t.simd.vmul(t.simd.vlds(state_a[r, 64]), decay), t.simd.vlds(upd[r, 64]))
-                                t.simd.vsts(state_a[r, 0], lo)
-                                t.simd.vsts(state_a[r, 64], hi)
-                                next_h, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(next_h, packed_h[0, r * 16], 65 * 16)
-                        sub = t.sub_block_id()
-                        t.copy_ub_to_l1(
-                            t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                            t.subview(hflat_a, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("local_output_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        t.cube.mmad(qkdl, vn_l1, wc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wc,
-                            local,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("state_delta_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        t.cube.mmad(kl_b, vn_l1, hc, transpose_a=True, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            hc,
-                            upd,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.vector.task("emit_output_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                decay = t.simd.vlds(output_decay_b[sub * 32 + r], dist="BRC_B32")
-                                lo = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod_b[r, 0]), decay), t.simd.vlds(local[r, 0])),
-                                    SCALE,
-                                )
-                                hi = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod_b[r, 64]), decay), t.simd.vlds(local[r, 64])),
-                                    SCALE,
-                                )
-                                packed_out, unused_out = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsts(out[r, 0], packed_out)
-                        t.store_ub_to_gm(out, t.view(O + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.vector.task("advance_state_b", stage=0):
-                        job = bh_b * num_chunks + chunk
-                        with t.scope.simd():
-                            decay = t.simd.vlds(output_decay_b[63], dist="BRC_B32")
-                            for r in t.range(64):
-                                lo = t.simd.vadd(t.simd.vmul(t.simd.vlds(state_b[r, 0]), decay), t.simd.vlds(upd[r, 0]))
-                                hi = t.simd.vadd(t.simd.vmul(t.simd.vlds(state_b[r, 64]), decay), t.simd.vlds(upd[r, 64]))
-                                t.simd.vsts(state_b[r, 0], lo)
-                                t.simd.vsts(state_b[r, 64], hi)
-                                next_h, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(next_h, packed_h[0, r * 16], 65 * 16)
-                        sub = t.sub_block_id()
-                        t.copy_ub_to_l1(
-                            t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                            t.subview(hflat_b, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                        )
+        """Stage 2: Fused chunk-64 state recurrence and output projection.
 
-            with t.scope.vector():
-                sub = t.sub_block_id()
-                t.store_ub_to_gm(state_a, t.view(HT + bh_a * 16384 + sub * 8192, (64, 128)))
-                t.store_ub_to_gm(state_b, t.view(HT + bh_b * 16384 + sub * 8192, (64, 128)))
+        Grid: ``(B * HV,)``.
+        Keeps the recurrent state ``H[128, 128]`` FP32 resident in UB as two
+        ``[128, 64]`` halves (64 KB total, matching A2's 192 KB UB budget) and
+        eliminates all GM traffic for intermediate per-chunk ``H`` and ``v_new``.
+        """
+        bh = tl.program_id(0).to(tl.int32)
+        b = bh // HV
+        hv = bh % HV
+        hq = hv // GROUP_SIZE
+        qbh = b * HQ + hq
 
-    @t.jit
-    def _state_tail(
-        Q,
-        K,
-        V,
-        Beta,
-        A,
-        QKD,
-        W,
-        U,
-        KD,
-        GC,
-        H0,
-        HT,
-        O,
-        S,
-        HQ: t.constexpr,
-        HV: t.constexpr,
-        SCALE: t.constexpr,
-        TOTAL,
-        CORES,
-        STORE_KD: t.constexpr,
-        USE_INITIAL_STATE: t.constexpr,
-        OFFSET,
-    ):
-        num_chunks = S // 64
-        group_size: t.constexpr = HV // HQ
-        for bh in t.range(OFFSET + t.program_id(0), OFFSET + TOTAL, CORES):
-            qh = (bh // HV) * HQ + (bh % HV) // group_size
-            prod = t.alloc((32, 128), t.float32)
-            local = t.alloc((32, 128), t.float32)
-            out = t.alloc((32, 128), t.bfloat16)
-            qkdl = t.alloc((4, 4, 16, 16), t.bfloat16, space="l1")
-            h_l1 = t.alloc((8, 8, 16, 16), t.bfloat16, space="l1")
-            vn_l1 = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            hflat = t.reshape(h_l1, (8, 2048))
-            vnflat = t.reshape(vn_l1, (8, 1024))
-            state = t.alloc((64, 128), t.float32)
-            packed_h = t.alloc((8, 64 * 16 + 16), t.bfloat16)
-            wh = t.alloc((32, 128), t.float32)
-            upd = t.alloc((64, 128), t.float32)
-            u = t.alloc((32, 128), t.bfloat16)
-            packed_v = t.alloc((8, 32 * 16 + 16), t.bfloat16)
-            gates = t.alloc((64,), t.float32)
-            output_decay = t.alloc((64,), t.float32)
-            wq_l1 = t.alloc((8, 8, 16, 16), t.bfloat16, space="l1")
-            wq_l0c = t.alloc((8, 8, 16, 16), t.float32, space="l0c")
-            wl = t.subview(wq_l1, offsets=(0, 0, 0, 0), sizes=(8, 4, 16, 16))
-            ql = t.subview(wq_l1, offsets=(0, 4, 0, 0), sizes=(8, 4, 16, 16))
-            wh_l0c = t.subview(wq_l0c, offsets=(0, 0, 0, 0), sizes=(8, 4, 16, 16))
-            qh_l0c = t.subview(wq_l0c, offsets=(0, 4, 0, 0), sizes=(8, 4, 16, 16))
-            kl = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            key_tile = t.alloc((32, 128), t.bfloat16)
-            kd_weights = t.alloc((64,), t.float32)
-            kd_packed = t.alloc((8, 33 * 16), t.bfloat16)
-            kd_flat = t.reshape(kl, (8, 1024))
-            if STORE_KD:
-                kd_nd = t.alloc((32, 128), t.bfloat16)
-            v_tile = t.alloc((32, 128), t.bfloat16)
-            beta_half = t.alloc((32,), t.float32)
-            v_packed = t.alloc((8, 33 * 16), t.bfloat16)
-            v_beta_l1 = t.alloc((8, 4, 16, 16), t.bfloat16, space="l1")
-            v_beta_flat = t.reshape(v_beta_l1, (8, 1024))
-            inverse_l1 = t.alloc((4, 4, 16, 16), t.bfloat16, space="l1")
-            u_acc = t.alloc((8, 4, 16, 16), t.float32, space="l0c")
-            wc = t.alloc((8, 4, 16, 16), t.float32, space="l0c")
-            hc = t.alloc((8, 8, 16, 16), t.float32, space="l0c")
-            with t.scope.vector():
-                if USE_INITIAL_STATE:
-                    sub = t.sub_block_id()
-                    t.load_gm_to_ub(t.view(H0 + bh * 16384 + sub * 8192, (64, 128)), state)
-                else:
-                    t.fill(state, 0.0)
-            for chunk in t.range(num_chunks):
-                for tick in t.pipeline(1):
-                    with triton.language.extra.tla.scope.vector.task("state_input", stage=0):
-                        job = bh * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(GC + job * 64, (64,)), gates)
-                        if chunk == 0:
-                            if USE_INITIAL_STATE:
-                                with t.scope.simd():
-                                    for r in t.range(64):
-                                        lo = t.simd.vlds(state[r, 0])
-                                        hi = t.simd.vlds(state[r, 64])
-                                        init_h, unused = t.simd.vdintlv(
-                                            t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                            t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                        )
-                                        t.simd.vsstb(init_h, packed_h[0, r * 16], 65 * 16)
-                            else:
-                                t.fill(packed_h, 0)
-                            t.copy_ub_to_l1(
-                                t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                                t.subview(hflat, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                            )
-                    with triton.language.extra.tla.scope.vector.task("gated_key", stage=0):
-                        job = bh * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        t.load_gm_to_ub(t.view(K + qh * S * 128 + chunk * 8192 + sub * 4096, (32, 128)), key_tile)
-                        t.load_gm_to_ub(t.view(V + job * 8192 + sub * 4096, (32, 128)), v_tile)
-                        t.load_gm_to_ub(t.view(Beta + job * 64 + sub * 32, (32,)), beta_half)
-                        with t.scope.simd():
-                            last = t.simd.vlds(gates[63], dist="BRC_B32")
-                            prefix = t.simd.vlds(gates[0])
-                            t.simd.vsts(kd_weights[0], t.simd.vexp(t.simd.vsub(last, prefix)))
-                            t.simd.vsts(output_decay[0], t.simd.vexp(prefix))
-                            t.simd.membar("VST_VLD")
-                            for row in t.range(32):
-                                factor = t.simd.vlds(kd_weights[sub * 32 + row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(key_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(key_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, factor), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, kd_packed[0, row * 16], 33 * 16)
-                                if STORE_KD:
-                                    t.simd.vsts(kd_nd[row, 0], packed)
-                                beta = t.simd.vlds(beta_half[row], dist="BRC_B32")
-                                lo = t.simd.vextf(t.simd.vlds(v_tile[row, 0], dist="UNPK_B16"), t.float32)
-                                hi = t.simd.vextf(t.simd.vlds(v_tile[row, 64], dist="UNPK_B16"), t.float32)
-                                packed, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(t.simd.vmul(lo, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(t.simd.vmul(hi, beta), t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed, v_packed[0, row * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(v_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(v_beta_flat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        t.copy_ub_to_l1(
-                            t.subview(kd_packed, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(kd_flat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                        if STORE_KD:
-                            t.store_ub_to_gm(kd_nd, t.view(KD + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.cube.task("state_products", stage=0):
-                        job = bh * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(W + job * 8192, (64, 128)), wl)
-                        t.load_gm_to_l1(t.view(Q + qh * S * 128 + chunk * 8192, (64, 128)), ql)
-                        t.load_gm_to_l1(t.view(QKD + job * 4096, (64, 64)), qkdl)
-                        t.cube.mmad(wq_l1, h_l1, wq_l0c, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wh_l0c,
-                            wh,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        t.copy_l0c_to_ub(
-                            qh_l0c,
-                            prod,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("produce_u", stage=0):
-                        job = bh * num_chunks + chunk
-                        t.load_gm_to_l1(t.view(A + job * 4096, (64, 64)), inverse_l1)
-                        t.cube.mmad(inverse_l1, v_beta_l1, u_acc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            u_acc,
-                            u,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                        if STORE_KD:
-                            t.store_l0c_to_gm(
-                                u_acc,
-                                t.view(U + job * 8192, (64, 128)),
-                                t.FixpipeL0C2GMParams(
-                                    dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                    pre_quant=t.FixpipePreQuantMode.F322BF16,
-                                ),
-                            )
-                    with triton.language.extra.tla.scope.vector.task("value_residual", stage=0):
-                        job = bh * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                lo = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 0], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 0]),
-                                )
-                                hi = t.simd.vsub(
-                                    t.simd.vextf(t.simd.vlds(u[r, 64], dist="UNPK_B16"), t.float32),
-                                    t.simd.vlds(wh[r, 64]),
-                                )
-                                packed_5, unused_5 = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(packed_5, packed_v[0, r * 16], 33 * 16)
-                        t.copy_ub_to_l1(
-                            t.subview(packed_v, offsets=(0, 0), sizes=(8, 512)),
-                            t.subview(vnflat, offsets=(0, sub * 512), sizes=(8, 512)),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("local_output", stage=0):
-                        job = bh * num_chunks + chunk
-                        t.cube.mmad(qkdl, vn_l1, wc, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            wc,
-                            local,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.cube.task("state_delta", stage=0):
-                        job = bh * num_chunks + chunk
-                        t.cube.mmad(kl, vn_l1, hc, transpose_a=True, clear_accum=True)
-                        t.copy_l0c_to_ub(
-                            hc,
-                            upd,
-                            t.FixpipeL0C2UBParams(
-                                dma_mode=t.FixpipeDMAMode.NZ2ND,
-                                dual_dst_mode=t.FixpipeDualDstMode.ROW_SPLIT,
-                                sub_block_idx=None,
-                            ),
-                        )
-                    with triton.language.extra.tla.scope.vector.task("emit_output", stage=0):
-                        job = bh * num_chunks + chunk
-                        sub = t.sub_block_id()
-                        with t.scope.simd():
-                            for r in t.range(32):
-                                decay = t.simd.vlds(output_decay[sub * 32 + r], dist="BRC_B32")
-                                lo = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod[r, 0]), decay), t.simd.vlds(local[r, 0])),
-                                    SCALE,
-                                )
-                                hi = t.simd.vmuls(
-                                    t.simd.vadd(t.simd.vmul(t.simd.vlds(prod[r, 64]), decay), t.simd.vlds(local[r, 64])),
-                                    SCALE,
-                                )
-                                packed_out, unused_out = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsts(out[r, 0], packed_out)
-                        t.store_ub_to_gm(out, t.view(O + job * 8192 + sub * 4096, (32, 128)))
-                    with triton.language.extra.tla.scope.vector.task("advance_state", stage=0):
-                        job = bh * num_chunks + chunk
-                        with t.scope.simd():
-                            decay = t.simd.vlds(output_decay[63], dist="BRC_B32")
-                            for r in t.range(64):
-                                lo = t.simd.vadd(t.simd.vmul(t.simd.vlds(state[r, 0]), decay), t.simd.vlds(upd[r, 0]))
-                                hi = t.simd.vadd(t.simd.vmul(t.simd.vlds(state[r, 64]), decay), t.simd.vlds(upd[r, 64]))
-                                t.simd.vsts(state[r, 0], lo)
-                                t.simd.vsts(state[r, 64], hi)
-                                next_h, unused = t.simd.vdintlv(
-                                    t.simd.vcvt(lo, t.bfloat16, round=t.simd.ROUND.A),
-                                    t.simd.vcvt(hi, t.bfloat16, round=t.simd.ROUND.A),
-                                )
-                                t.simd.vsstb(next_h, packed_h[0, r * 16], 65 * 16)
-                        sub = t.sub_block_id()
-                        t.copy_ub_to_l1(
-                            t.subview(packed_h, offsets=(0, 0), sizes=(8, 1024)),
-                            t.subview(hflat, offsets=(0, sub * 1024), sizes=(8, 1024)),
-                        )
+        s_i64 = S.to(tl.int64)
+        q_base = qbh.to(tl.int64) * s_i64 * 128
+        v_base = bh.to(tl.int64) * s_i64 * 128
+        g_base = bh.to(tl.int64) * s_i64
+        qkd_head_base = bh.to(tl.int64) * NUM_CHUNKS.to(tl.int64) * 4096
+        h_base = bh.to(tl.int64) * 128 * 128
 
-            with t.scope.vector():
-                sub = t.sub_block_id()
-                t.store_ub_to_gm(state, t.view(HT + bh * 16384 + sub * 8192, (64, 128)))
+        offs_k = tl.arange(0, 128).to(tl.int64)
+        offs_v1 = tl.arange(0, 64).to(tl.int64)
+        offs_v2 = offs_v1 + 64
+        offs_64 = tl.arange(0, 64).to(tl.int32)
+        offs_64_i64 = offs_64.to(tl.int64)
+        qkd_offs = offs_64_i64[:, None] * 64 + offs_64_i64[None, :]
 
+        # Resident FP32 state H [128, 128] split across two V-halves [128, 64].
+        if USE_INITIAL_STATE:
+            b_h1 = tl.load(H0_ptr + h_base + offs_k[:, None] * 128 + offs_v1[None, :]).to(tl.float32)
+            b_h2 = tl.load(H0_ptr + h_base + offs_k[:, None] * 128 + offs_v2[None, :]).to(tl.float32)
+        else:
+            b_h1 = tl.zeros([128, 64], dtype=tl.float32)
+            b_h2 = tl.zeros([128, 64], dtype=tl.float32)
 
-def _padded_seq_len(seq_len: int, batch: int, kv_heads: int) -> int:
-    """Compute a chunk-64-aligned length that also satisfies paired chunk jobs."""
-    chunks = (seq_len + _CHUNK_SIZE - 1) // _CHUNK_SIZE
-    if chunks == 0:
-        chunks = 1
-    # _prepare_all schedules chunk jobs in pairs; add one zero-padded chunk
-    # only when batch * kv_heads * chunks is odd (exact identity for GDN).
-    if (batch * kv_heads * chunks) % 2 != 0:
-        chunks += 1
-    return chunks * _CHUNK_SIZE
+        for c in range(NUM_CHUNKS):
+            t_start = c * 64
+            offs_t = t_start + offs_64
+            mask_t = offs_t < S
+            offs_t_i64 = offs_t.to(tl.int64)
+            row_off_128 = offs_t_i64[:, None] * 128
+            mask_row = mask_t[:, None]
 
+            b_g = tl.load(G_ptr + g_base + offs_t_i64, mask=mask_t, other=0.0).to(tl.float32)
+            last_idx = tl.minimum(t_start + 64, S) - 1
+            g_last = tl.load(G_ptr + g_base + last_idx.to(tl.int64)).to(tl.float32)
 
-def _pad_bnsd_inputs(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    target_len: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-pad BNSD/BHS tensors along the sequence axis to ``target_len``.
+            decay_last = tl.exp(g_last)
+            decay_k = tl.where(mask_t, tl.exp(g_last - b_g), 0.0)
+            decay_q = tl.where(mask_t, tl.exp(b_g) * scale, 0.0)
 
-    Zeroing q, k, v, g, and beta on padded tail tokens preserves both the
-    prefix outputs and the final recurrent state exactly (exp(0) == 1 and
-    beta == 0 yields zero state update).
-    """
-    pad = target_len - q.shape[2]
-    if pad == 0:
-        return q, k, v, g, beta
-    q = F.pad(q, (0, 0, 0, pad), value=0.0).contiguous()
-    k = F.pad(k, (0, 0, 0, pad), value=0.0).contiguous()
-    v = F.pad(v, (0, 0, 0, pad), value=0.0).contiguous()
-    g = F.pad(g, (0, pad), value=0.0).contiguous()
-    beta = F.pad(beta, (0, pad), value=0.0).contiguous()
-    return q, k, v, g, beta
+            b_w = tl.load(W_ptr + v_base + row_off_128 + offs_k[None, :], mask=mask_row, other=0.0)
+            b_q = tl.load(Q_ptr + q_base + row_off_128 + offs_k[None, :], mask=mask_row, other=0.0)
+            b_q_scaled = (b_q.to(tl.float32) * decay_q[:, None]).to(tl.bfloat16)
+            b_k_t = tl.load(
+                K_ptr + q_base + offs_t_i64[None, :] * 128 + offs_k[:, None],
+                mask=mask_t[None, :],
+                other=0.0,
+            )
+            b_qkd = tl.load(QKD_ptr + qkd_head_base + c.to(tl.int64) * 4096 + qkd_offs)
+
+            # V-half 1: cols [0, 64)
+            b_h1_bf16 = b_h1.to(tl.bfloat16)
+            b_u1 = tl.load(U_ptr + v_base + row_off_128 + offs_v1[None, :], mask=mask_row, other=0.0)
+            b_vnew1 = b_u1.to(tl.float32) - tl.dot(b_w, b_h1_bf16)
+            b_out1 = tl.dot(b_q_scaled, b_h1_bf16) + tl.dot(b_qkd, b_vnew1.to(tl.bfloat16))
+            tl.store(OUT_ptr + v_base + row_off_128 + offs_v1[None, :], b_out1.to(tl.bfloat16), mask=mask_row)
+            b_h1 = b_h1 * decay_last + tl.dot(b_k_t, (b_vnew1 * decay_k[:, None]).to(tl.bfloat16))
+
+            # V-half 2: cols [64, 128)
+            b_h2_bf16 = b_h2.to(tl.bfloat16)
+            b_u2 = tl.load(U_ptr + v_base + row_off_128 + offs_v2[None, :], mask=mask_row, other=0.0)
+            b_vnew2 = b_u2.to(tl.float32) - tl.dot(b_w, b_h2_bf16)
+            b_out2 = tl.dot(b_q_scaled, b_h2_bf16) + tl.dot(b_qkd, b_vnew2.to(tl.bfloat16))
+            tl.store(OUT_ptr + v_base + row_off_128 + offs_v2[None, :], b_out2.to(tl.bfloat16), mask=mask_row)
+            b_h2 = b_h2 * decay_last + tl.dot(b_k_t, (b_vnew2 * decay_k[:, None]).to(tl.bfloat16))
+
+        if STORE_FINAL_STATE:
+            tl.store(HT_ptr + h_base + offs_k[:, None] * 128 + offs_v1[None, :], b_h1)
+            tl.store(HT_ptr + h_base + offs_k[:, None] * 128 + offs_v2[None, :], b_h2)
 
 
 def tla_gdn_forward(
@@ -1173,162 +306,143 @@ def tla_gdn_forward(
     initial_state: torch.Tensor | None = None,
     scale: float | None = None,
     output_final_state: bool = True,
-    return_intermediates: bool = False,
     cube_cores: int | None = None,
-):
-    """Run batched BNSD TLA GDN forward with optional initial state and padding.
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run the A2-compatible 2-stage Triton-Ascend chunk-64 GDN forward pass.
 
     Args:
-        q: ``(B, HQ, S, 128)`` contiguous BF16, pre-normalized.
-        k: ``(B, HQ, S, 128)`` contiguous BF16, pre-normalized.
-        v: ``(B, HV, S, 128)`` contiguous BF16 (`HV % HQ == 0`).
-        g: ``(B, HV, S)`` contiguous FP32 natural-log decay gate (`<= 0`).
-        beta: ``(B, HV, S)`` contiguous FP32 post-sigmoid step size in `(0, 1)`.
-        initial_state: Optional ``(B, HV, 128, 128)`` FP32 state in K-first
-            ``[Dk, Dv]`` orientation.
-        scale: Query scale factor (defaults to ``128 ** -0.5``).
-        output_final_state: Whether to return the FP32 ``(B, HV, 128, 128)``
-            K-first final state.
-        return_intermediates: Also return ``A, G, W, U, KD, QKD`` for debugging.
-        cube_cores: Override AICore count (auto-detected when ``None``).
+        q: ``[B, HQ, S, 128]`` BF16, contiguous.
+        k: ``[B, HQ, S, 128]`` BF16, contiguous.
+        v: ``[B, HV, S, 128]`` BF16, contiguous (``HV % HQ == 0``).
+        g: ``[B, HV, S]`` FP32 log-decay gate, contiguous.
+        beta: ``[B, HV, S]`` FP32 update rate, contiguous.
+        initial_state: Optional ``[B, HV, 128, 128]`` FP32 K-first state.
+        scale: Query scale; defaults to ``128**-0.5``.
+        output_final_state: If True, returns FP32 K-first final state
+            ``[B, HV, 128, 128]``.
+        cube_cores: Unused on standard Triton-Ascend (kept for API parity).
     """
-    if not HAS_TLA:
-        raise RuntimeError("Triton TLA (triton.language.extra.tla) is not available in this environment.")
+    del cube_cores
+    if not HAS_TRITON:
+        raise RuntimeError("Triton-Ascend is not available in this environment.")
 
-    batch, q_heads, orig_seq, width = q.shape
-    kv_heads = v.shape[1]
-    if k.shape != (batch, q_heads, orig_seq, _HEAD_DIM):
-        raise ValueError(f"Expected k shape {(batch, q_heads, orig_seq, _HEAD_DIM)}, got {tuple(k.shape)}")
-    if v.shape != (batch, kv_heads, orig_seq, _HEAD_DIM):
-        raise ValueError(f"Expected v shape {(batch, kv_heads, orig_seq, _HEAD_DIM)}, got {tuple(v.shape)}")
-    if width != _HEAD_DIM:
-        raise ValueError(f"TLA GDN requires head_dim == {_HEAD_DIM}, got {width}")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"Expected 4D BNSD q/k/v tensors, got {q.shape}, {k.shape}, {v.shape}")
+    if q.shape != k.shape:
+        raise ValueError(f"q and k must share the same shape, got {q.shape} vs {k.shape}")
+
+    batch, q_heads, seq_len, head_dim = q.shape
+    v_batch, kv_heads, v_seq_len, v_dim = v.shape
+    if (v_batch, v_seq_len, head_dim, v_dim) != (batch, seq_len, _HEAD_DIM, _HEAD_DIM):
+        raise ValueError(f"Incompatible shapes for chunk-64 GDN (D=128): q={q.shape}, v={v.shape}")
     if kv_heads % q_heads != 0:
-        raise ValueError(f"kv_heads ({kv_heads}) must be divisible by q_heads ({q_heads})")
-    if not (q.dtype == k.dtype == v.dtype == torch.bfloat16):
-        raise ValueError(f"TLA GDN requires BF16 q/k/v, got {q.dtype}/{k.dtype}/{v.dtype}")
-    if g.shape != (batch, kv_heads, orig_seq) or beta.shape != (batch, kv_heads, orig_seq):
-        raise ValueError(f"Expected g/beta shape {(batch, kv_heads, orig_seq)}, got {tuple(g.shape)}/{tuple(beta.shape)}")
+        raise ValueError(f"HV ({kv_heads}) must be divisible by HQ ({q_heads})")
+    if g.shape != (batch, kv_heads, seq_len) or beta.shape != (batch, kv_heads, seq_len):
+        raise ValueError(f"g/beta shape mismatch: g={g.shape}, beta={beta.shape}, expected {(batch, kv_heads, seq_len)}")
 
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-    g = g.to(torch.float32).contiguous()
-    beta = beta.to(torch.float32).contiguous()
+    group_size = kv_heads // q_heads
+    scale_val = float(_HEAD_DIM**-0.5 if scale is None else scale)
+
+    if seq_len == 0:
+        out_empty = torch.empty_like(v)
+        if not output_final_state:
+            return out_empty, None
+        if initial_state is not None:
+            return out_empty, initial_state.to(torch.float32).contiguous().clone()
+        return out_empty, torch.zeros((batch, kv_heads, _HEAD_DIM, _HEAD_DIM), dtype=torch.float32, device=v.device)
+
+    q_c = q.to(torch.bfloat16).contiguous()
+    k_c = k.to(torch.bfloat16).contiguous()
+    v_c = v.to(torch.bfloat16).contiguous()
+    g_c = g.to(torch.float32).contiguous()
+    beta_c = beta.to(torch.float32).contiguous()
 
     use_initial_state = initial_state is not None
-    if initial_state is not None:
-        if initial_state.shape != (batch, kv_heads, _HEAD_DIM, _HEAD_DIM):
-            raise ValueError(
-                f"Expected initial_state shape {(batch, kv_heads, _HEAD_DIM, _HEAD_DIM)}, got {tuple(initial_state.shape)}"
-            )
-        h0 = initial_state.to(torch.float32).contiguous()
+    if use_initial_state:
+        h0_c = initial_state.to(torch.float32).contiguous()
+        if h0_c.shape != (batch, kv_heads, _HEAD_DIM, _HEAD_DIM):
+            raise ValueError(f"initial_state shape mismatch: {h0_c.shape} vs {(batch, kv_heads, _HEAD_DIM, _HEAD_DIM)}")
     else:
-        h0 = None
+        # Dummy non-null pointer (never dereferenced when USE_INITIAL_STATE=False).
+        h0_c = g_c
 
-    seq_pad = _padded_seq_len(orig_seq, batch, kv_heads)
-    if seq_pad != orig_seq:
-        q, k, v, g, beta = _pad_bnsd_inputs(q, k, v, g, beta, seq_pad)
+    num_chunks = (seq_len + _CHUNK_SIZE - 1) // _CHUNK_SIZE
+    device = v_c.device
 
-    scale_val = width**-0.5 if scale is None else float(scale)
-    jobs = batch * kv_heads * (seq_pad // _CHUNK_SIZE)
-    cores = get_tla_cube_cores() if cube_cores is None else int(cube_cores)
+    g_cumsum = torch.empty((batch, kv_heads, seq_len), dtype=torch.float32, device=device)
+    w_buf = torch.empty((batch, kv_heads, seq_len, _HEAD_DIM), dtype=torch.bfloat16, device=device)
+    u_buf = torch.empty((batch, kv_heads, seq_len, _HEAD_DIM), dtype=torch.bfloat16, device=device)
+    qkd_buf = torch.empty(
+        (batch, kv_heads, num_chunks, _CHUNK_SIZE, _CHUNK_SIZE),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    out = torch.empty((batch, kv_heads, seq_len, _HEAD_DIM), dtype=torch.bfloat16, device=device)
+    if output_final_state:
+        final_state = torch.empty((batch, kv_heads, _HEAD_DIM, _HEAD_DIM), dtype=torch.float32, device=device)
+        ht_arg = final_state
+    else:
+        final_state = None
+        ht_arg = g_c
 
-    qkd = torch.empty((jobs, _CHUNK_SIZE, _CHUNK_SIZE), dtype=torch.bfloat16, device=q.device)
-    a = torch.empty_like(qkd)
-    kd = torch.empty_like(v) if return_intermediates else v
-    gc = torch.empty_like(g)
-    w = torch.empty_like(v)
-    u = torch.empty_like(v) if return_intermediates else v
-    state = torch.empty((batch, kv_heads, _HEAD_DIM, _HEAD_DIM), dtype=torch.float32, device=q.device)
-    output = torch.empty_like(v)
-    h0_arg = h0 if h0 is not None else state
-
-    prepare_blocks = min(jobs // 2, cores)
-    _prepare_all[(prepare_blocks,)](
-        q,
-        k,
-        g,
-        beta,
-        a,
-        gc,
-        qkd,
-        w,
-        S=seq_pad,
+    _prepare_wy_chunk64_kernel[(batch * kv_heads, num_chunks)](
+        q_c,
+        k_c,
+        v_c,
+        g_c,
+        beta_c,
+        g_cumsum,
+        w_buf,
+        u_buf,
+        qkd_buf,
+        seq_len,
+        num_chunks,
+        scale_val,
         HQ=q_heads,
         HV=kv_heads,
-        TOTAL=jobs,
-        CORES=prepare_blocks,
-        STORE_A=True,
+        GROUP_SIZE=group_size,
     )
 
-    heads = batch * kv_heads
-    paired_heads = (heads // (2 * cores)) * (2 * cores)
-    remainder = heads - paired_heads
-    if paired_heads:
-        _state_output[(cores,)](
-            q,
-            k,
-            v,
-            beta,
-            a,
-            qkd,
-            w,
-            u,
-            kd,
-            gc,
-            h0_arg,
-            state,
-            output,
-            S=seq_pad,
-            HQ=q_heads,
-            HV=kv_heads,
-            SCALE=scale_val,
-            TOTAL=paired_heads,
-            CORES=cores,
-            STORE_KD=return_intermediates,
-            USE_INITIAL_STATE=use_initial_state,
-        )
-    if remainder:
-        tail_blocks = min(remainder, cores)
-        _state_tail[(tail_blocks,)](
-            q,
-            k,
-            v,
-            beta,
-            a,
-            qkd,
-            w,
-            u,
-            kd,
-            gc,
-            h0_arg,
-            state,
-            output,
-            S=seq_pad,
-            HQ=q_heads,
-            HV=kv_heads,
-            SCALE=scale_val,
-            TOTAL=remainder,
-            CORES=tail_blocks,
-            STORE_KD=return_intermediates,
-            USE_INITIAL_STATE=use_initial_state,
-            OFFSET=paired_heads,
-        )
+    _state_output_a2_kernel[(batch * kv_heads,)](
+        q_c,
+        k_c,
+        g_cumsum,
+        w_buf,
+        u_buf,
+        qkd_buf,
+        h0_c,
+        out,
+        ht_arg,
+        seq_len,
+        num_chunks,
+        scale_val,
+        HQ=q_heads,
+        HV=kv_heads,
+        GROUP_SIZE=group_size,
+        USE_INITIAL_STATE=use_initial_state,
+        STORE_FINAL_STATE=output_final_state,
+    )
 
-    if seq_pad != orig_seq:
-        output = output[:, :, :orig_seq, :]
+    return out, final_state
 
-    if return_intermediates:
-        return output, state, dict(a=a, g=gc, w=w, u=u, kd=kd, qkd=qkd)
-    return output, state if output_final_state else None
+
+def _apply_qk_l2norm(x: torch.Tensor) -> torch.Tensor:
+    """L2-normalize Q or K along the last dimension using FLA Triton kernel on NPU."""
+    if x.device.type == "npu":
+        try:
+            from vllm_ascend.ops.triton.fla.l2norm import l2norm_fwd
+
+            return l2norm_fwd(x)
+        except Exception:
+            pass
+    return F.normalize(x.to(torch.float32), p=2, dim=-1, eps=1e-6).to(x.dtype)
 
 
 def _normalize_cu_seqlens(cu_seqlens: Sequence[int] | torch.Tensor | None, total_tokens: int) -> list[int]:
     if cu_seqlens is None:
         return [0, total_tokens]
     if isinstance(cu_seqlens, torch.Tensor):
-        return [int(x) for x in cu_seqlens.detach().cpu().reshape(-1).tolist()]
+        return [int(x) for x in cu_seqlens.detach().cpu().tolist()]
     return [int(x) for x in cu_seqlens]
 
 
@@ -1339,26 +453,27 @@ def tla_chunk_gated_delta_rule(
     g: torch.Tensor,
     beta: torch.Tensor,
     *,
-    initial_state: torch.Tensor | None = None,
-    cu_seqlens: Sequence[int] | torch.Tensor | None = None,
     scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
     output_final_state: bool = True,
+    cu_seqlens: Sequence[int] | torch.Tensor | None = None,
     use_qk_l2norm: bool = True,
     state_v_first: bool = True,
     head_first: bool = False,
     g_head_major: bool = False,
     cube_cores: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Varlen chunked GDN prefill entry point matching vLLM-Ascend's contract.
+    """High-level vllm-ascend entry point for the A2 Triton-Ascend GDN prefill kernel.
 
-    Accepts packed inputs ``q/k: [1, T, Nk, 128]``, ``v: [1, T, Nv, 128]``
-    (or ``[1, H, T, 128]`` when ``head_first=True``), ``g/beta: [1, T, Nv]``
-    (or ``[1, Nv, T]`` when ``g_head_major=True``), and ``initial_state`` of
-    shape ``[N, Nv, 128, 128]`` (V-first when ``state_v_first=True``).
+    Accepts either BSND ``[1, T, H, D]`` (``head_first=False``) or BNSD
+    ``[1, H, T, D]`` (``head_first=True``) tensors, optional head-major ``g``/
+    ``beta`` (``[1, HV, T]`` when ``g_head_major=True``), ``cu_seqlens`` varlen
+    boundaries, and optional V-first ``[N, HV, V, K]`` initial states.
 
-    Returns ``(output, final_state)`` where ``output`` has shape
-    ``[1, T, Nv, 128]`` (sequence-major BSND) and ``final_state`` has shape
-    ``[N, Nv, 128, 128]`` in the same orientation as ``initial_state``.
+    Returns:
+        ``(out, final_state)`` where ``out`` has shape ``[1, T, HV, D]`` (BSND)
+        and ``final_state`` (if ``output_final_state=True``) has shape
+        ``[N, HV, V, K]`` when ``state_v_first=True`` else ``[N, HV, K, V]``.
     """
     if head_first:
         q_bnsd = q.contiguous()
@@ -1369,42 +484,39 @@ def tla_chunk_gated_delta_rule(
         k_bnsd = k.transpose(1, 2).contiguous()
         v_bnsd = v.transpose(1, 2).contiguous()
 
+    if g_head_major:
+        g_bhs = g.contiguous()
+        beta_bhs = beta.contiguous()
+    else:
+        g_bhs = g.transpose(1, 2).contiguous()
+        beta_bhs = beta.transpose(1, 2).contiguous()
+
     if use_qk_l2norm:
         q_bnsd = _apply_qk_l2norm(q_bnsd)
         k_bnsd = _apply_qk_l2norm(k_bnsd)
 
-    if g_head_major:
-        g_bhs = g.to(torch.float32).contiguous()
-        beta_bhs = beta.to(torch.float32).contiguous()
-    else:
-        g_bhs = g.transpose(1, 2).to(torch.float32).contiguous()
-        beta_bhs = beta.transpose(1, 2).to(torch.float32).contiguous()
-
-    _, q_heads, total_tokens, head_dim = q_bnsd.shape
+    batch, q_heads, total_tokens, head_dim = q_bnsd.shape
     kv_heads = v_bnsd.shape[1]
-    offsets = _normalize_cu_seqlens(cu_seqlens, total_tokens)
-    num_seqs = len(offsets) - 1
+    cu_list = _normalize_cu_seqlens(cu_seqlens, total_tokens)
+    num_seqs = len(cu_list) - 1
 
-    if initial_state is not None:
-        init_k_first = (
-            initial_state.transpose(-1, -2).to(torch.float32).contiguous()
-            if state_v_first
-            else initial_state.to(torch.float32).contiguous()
-        )
-    else:
-        init_k_first = None
-
-    if num_seqs <= 0 or total_tokens == 0:
-        empty_out = torch.empty((1, total_tokens, kv_heads, head_dim), dtype=v.dtype, device=v.device)
+    if num_seqs <= 0:
+        out_empty = torch.empty((1, 0, kv_heads, head_dim), dtype=v_bnsd.dtype, device=v_bnsd.device)
         if not output_final_state:
-            return empty_out, None
-        if initial_state is not None:
-            return empty_out, initial_state.to(torch.float32).clone()
-        return empty_out, torch.zeros((num_seqs, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v.device)
+            return out_empty, None
+        empty_state = torch.empty((0, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v_bnsd.device)
+        return out_empty, empty_state
 
-    # Fast path: single non-empty sequence (zero-copy when already BNSD + BHS
-    # and 64-aligned).
-    if num_seqs == 1 and offsets[0] == 0 and offsets[1] == total_tokens:
+    # Convert optional initial_state to kernel's internal K-first [N, HV, K, V].
+    init_k_first: torch.Tensor | None = None
+    if initial_state is not None:
+        if state_v_first:
+            init_k_first = initial_state.transpose(-1, -2).to(torch.float32).contiguous()
+        else:
+            init_k_first = initial_state.to(torch.float32).contiguous()
+
+    # Fast path: single sequence (no padding needed — kernel natively handles any S).
+    if num_seqs == 1 and batch == 1 and cu_list[0] == 0 and cu_list[1] == total_tokens:
         out_bnsd, final_k_first = tla_gdn_forward(
             q_bnsd,
             k_bnsd,
@@ -1419,76 +531,71 @@ def tla_chunk_gated_delta_rule(
         out_bsnd = out_bnsd.transpose(1, 2).contiguous()
         if not output_final_state or final_k_first is None:
             return out_bsnd, None
-        final_state = final_k_first.transpose(-1, -2).contiguous() if state_v_first else final_k_first
-        return out_bsnd, final_state
+        final_out = final_k_first.transpose(-1, -2).contiguous() if state_v_first else final_k_first
+        return out_bsnd, final_out
 
-    # General varlen path: bucket active sequences by chunk-64 count so short
-    # sequences are never padded to the longest sequence in the batch.
-    out_bnsd = torch.empty((1, kv_heads, total_tokens, head_dim), dtype=v.dtype, device=v.device)
+    # Multi-sequence varlen path: bucket active sequences by ceil(L / 64).
+    out_bnsd_full = torch.empty((1, kv_heads, total_tokens, head_dim), dtype=torch.bfloat16, device=v_bnsd.device)
     if output_final_state:
         if init_k_first is not None:
-            final_k_first = init_k_first.clone()
+            final_k_full = init_k_first.clone()
         else:
-            final_k_first = torch.zeros(
-                (num_seqs, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v.device
+            final_k_full = torch.zeros(
+                (num_seqs, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v_bnsd.device
             )
     else:
-        final_k_first = None
+        final_k_full = None
 
     buckets: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
     for seq_idx in range(num_seqs):
-        start = offsets[seq_idx]
-        end = offsets[seq_idx + 1]
-        seq_len = end - start
-        if seq_len <= 0:
+        start, end = cu_list[seq_idx], cu_list[seq_idx + 1]
+        seg_len = end - start
+        if seg_len <= 0:
             continue
-        chunks = (seq_len + _CHUNK_SIZE - 1) // _CHUNK_SIZE
-        buckets[chunks].append((seq_idx, start, end))
+        padded_len = _padded_seq_len(seg_len)
+        buckets[padded_len].append((seq_idx, start, end))
 
-    for chunks, entries in buckets.items():
-        bucket_bs = len(entries)
-        bucket_seq_pad = _padded_seq_len(chunks * _CHUNK_SIZE, bucket_bs, kv_heads)
-        q_bucket = torch.zeros((bucket_bs, q_heads, bucket_seq_pad, head_dim), dtype=q_bnsd.dtype, device=v.device)
-        k_bucket = torch.zeros((bucket_bs, q_heads, bucket_seq_pad, head_dim), dtype=k_bnsd.dtype, device=v.device)
-        v_bucket = torch.zeros((bucket_bs, kv_heads, bucket_seq_pad, head_dim), dtype=v_bnsd.dtype, device=v.device)
-        g_bucket = torch.zeros((bucket_bs, kv_heads, bucket_seq_pad), dtype=torch.float32, device=v.device)
-        beta_bucket = torch.zeros((bucket_bs, kv_heads, bucket_seq_pad), dtype=torch.float32, device=v.device)
-        h0_bucket = (
-            torch.empty((bucket_bs, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v.device)
-            if init_k_first is not None
-            else None
-        )
+    for padded_len, segs in buckets.items():
+        bs = len(segs)
+        q_blk = torch.zeros((bs, q_heads, padded_len, head_dim), dtype=torch.bfloat16, device=v_bnsd.device)
+        k_blk = torch.zeros((bs, q_heads, padded_len, head_dim), dtype=torch.bfloat16, device=v_bnsd.device)
+        v_blk = torch.zeros((bs, kv_heads, padded_len, head_dim), dtype=torch.bfloat16, device=v_bnsd.device)
+        g_blk = torch.zeros((bs, kv_heads, padded_len), dtype=torch.float32, device=v_bnsd.device)
+        b_blk = torch.zeros((bs, kv_heads, padded_len), dtype=torch.float32, device=v_bnsd.device)
+        h0_blk: torch.Tensor | None = None
+        if init_k_first is not None:
+            h0_blk = torch.empty((bs, kv_heads, head_dim, head_dim), dtype=torch.float32, device=v_bnsd.device)
 
-        for local_idx, (seq_idx, start, end) in enumerate(entries):
-            seq_len = end - start
-            q_bucket[local_idx, :, :seq_len, :] = q_bnsd[0, :, start:end, :]
-            k_bucket[local_idx, :, :seq_len, :] = k_bnsd[0, :, start:end, :]
-            v_bucket[local_idx, :, :seq_len, :] = v_bnsd[0, :, start:end, :]
-            g_bucket[local_idx, :, :seq_len] = g_bhs[0, :, start:end]
-            beta_bucket[local_idx, :, :seq_len] = beta_bhs[0, :, start:end]
-            if h0_bucket is not None and init_k_first is not None:
-                h0_bucket[local_idx] = init_k_first[seq_idx]
+        for local_i, (seq_idx, start, end) in enumerate(segs):
+            seg_len = end - start
+            q_blk[local_i, :, :seg_len, :] = q_bnsd[0, :, start:end, :]
+            k_blk[local_i, :, :seg_len, :] = k_bnsd[0, :, start:end, :]
+            v_blk[local_i, :, :seg_len, :] = v_bnsd[0, :, start:end, :]
+            g_blk[local_i, :, :seg_len] = g_bhs[0, :, start:end]
+            b_blk[local_i, :, :seg_len] = beta_bhs[0, :, start:end]
+            if h0_blk is not None and init_k_first is not None:
+                h0_blk[local_i] = init_k_first[seq_idx]
 
-        out_bucket, state_bucket = tla_gdn_forward(
-            q_bucket,
-            k_bucket,
-            v_bucket,
-            g_bucket,
-            beta_bucket,
-            initial_state=h0_bucket,
+        out_blk, state_blk = tla_gdn_forward(
+            q_blk,
+            k_blk,
+            v_blk,
+            g_blk,
+            b_blk,
+            initial_state=h0_blk,
             scale=scale,
             output_final_state=output_final_state,
             cube_cores=cube_cores,
         )
 
-        for local_idx, (seq_idx, start, end) in enumerate(entries):
-            seq_len = end - start
-            out_bnsd[0, :, start:end, :] = out_bucket[local_idx, :, :seq_len, :]
-            if final_k_first is not None and state_bucket is not None:
-                final_k_first[seq_idx] = state_bucket[local_idx]
+        for local_i, (seq_idx, start, end) in enumerate(segs):
+            seg_len = end - start
+            out_bnsd_full[0, :, start:end, :] = out_blk[local_i, :, :seg_len, :]
+            if output_final_state and final_k_full is not None and state_blk is not None:
+                final_k_full[seq_idx] = state_blk[local_i]
 
-    out_bsnd = out_bnsd.transpose(1, 2).contiguous()
-    if final_k_first is None:
+    out_bsnd = out_bnsd_full.transpose(1, 2).contiguous()
+    if not output_final_state or final_k_full is None:
         return out_bsnd, None
-    final_state = final_k_first.transpose(-1, -2).contiguous() if state_v_first else final_k_first
-    return out_bsnd, final_state
+    final_out = final_k_full.transpose(-1, -2).contiguous() if state_v_first else final_k_full
+    return out_bsnd, final_out

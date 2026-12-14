@@ -79,14 +79,11 @@ def _gdn_sequential_ref(
     return out_bf16, state_fp32
 
 
-def test_padded_seq_len_alignment_and_pair_rule():
+def test_padded_seq_len_alignment():
     assert tla_mod._padded_seq_len(64, batch=1, kv_heads=4) == 64
     assert tla_mod._padded_seq_len(70, batch=1, kv_heads=4) == 128
-    # batch * kv_heads * chunks = 1 * 1 * 1 (odd) -> padded to 2 chunks (128).
-    assert tla_mod._padded_seq_len(17, batch=1, kv_heads=1) == 128
-    # batch * kv_heads * chunks = 1 * 3 * 1 (odd) -> padded to 2 chunks (128).
-    assert tla_mod._padded_seq_len(64, batch=1, kv_heads=3) == 128
-    # Zero length still rounds up cleanly to at least 1 chunk (or 2 if odd).
+    assert tla_mod._padded_seq_len(17, batch=1, kv_heads=1) == 64
+    assert tla_mod._padded_seq_len(64, batch=1, kv_heads=3) == 64
     assert tla_mod._padded_seq_len(0, batch=1, kv_heads=4) == 64
 
 
