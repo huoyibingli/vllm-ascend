@@ -152,23 +152,38 @@ class AscendTextGatedResidual(GatedResidual):
         return self.input_mix_weight_down.weight.detach()
 
     def prepare_textgr_nz_weights(self) -> bool:
-        """Build an immutable BF16 NZ pair for the A3 decomposed backend."""
+        """Build an immutable BF16 NZ pair for the A2/A3 decomposed backend."""
         self._textgr_nz_down = self._textgr_nz_up = None
         if not self._textgr_enabled or self._textgr_up is None:
             return False
         down, up = self._merged_textgr_down(), self._textgr_up
-        if any(
-            weight.dtype != torch.bfloat16
-            or weight.device.type != "npu"
-            or weight.ndim != 2
-            or any(dim == 0 or dim % 16 for dim in weight.shape)
-            for weight in (down, up)
-        ) or not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ):
+        if (
+            down.dtype != torch.bfloat16
+            or up.dtype != torch.bfloat16
+            or down.device.type != "npu"
+            or up.device.type != "npu"
+            or down.ndim != 2
+            or up.ndim != 2
+            or down.shape[0] == 0
+            or down.shape[1] == 0
+            or down.shape[1] % 16 != 0
+            or any(dim == 0 or dim % 16 for dim in up.shape)
+            or not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
+        ):
             return False
         import torch_npu
 
+        # With use_combine=True, down has hc_lowrank + hc_count rows (e.g. 260),
+        # which may not be 16-aligned for FRACTAL_NZ. Zero-padding extra rows
+        # preserves F.linear + masked _hc_down_silu_inject outputs identically.
+        if down.shape[0] % 16 != 0:
+            padded_rows = ((down.shape[0] + 15) // 16) * 16
+            down = F.pad(down, (0, 0, 0, padded_rows - down.shape[0]))
+        else:
+            down = down.contiguous()
+
         try:
-            nz_down = torch_npu.npu_format_cast(down.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+            nz_down = torch_npu.npu_format_cast(down, ACL_FORMAT_FRACTAL_NZ)
             nz_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
         except RuntimeError as exc:
             logger.warning_once("TextGR NZ weight preparation failed, retaining the stock path: %s", exc)
