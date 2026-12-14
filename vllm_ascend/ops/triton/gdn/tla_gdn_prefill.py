@@ -165,7 +165,9 @@ if HAS_TRITON:
         mask_b1 = (offs_r[:, None] == offs_c[None, :] + 1) & ((offs_c[None, :] & 1) == 0)
         A = tl.where(mask_b1, -L, A)
 
-        for shift in tl.static_range(1, 6):
+        # Reuse the inverse workspace across levels. Full unrolling exceeds
+        # the 192 KiB UB budget on Ascend910B3 with Triton-Ascend 3.6.0.post2.
+        for shift in tl.range(1, 6, loop_unroll_factor=1):
             r_blk = offs_r[:, None] >> shift
             c_blk = offs_c[None, :] >> shift
             mask_off = (r_blk == c_blk + 1) & ((c_blk & 1) == 0)
