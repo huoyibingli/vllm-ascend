@@ -724,6 +724,8 @@ class AscendConfig:
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    textgr_backend: Literal["auto", "native", "nz"] = "auto"
+    fla_gdn_chunk_size: Literal[64, 128] = 64
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
     operator_timeout_ms: int = 0

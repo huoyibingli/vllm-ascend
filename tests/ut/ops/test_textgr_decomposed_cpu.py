@@ -156,3 +156,35 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
     )
     hidden = torch.ones((rows, 128), dtype=torch.bfloat16)
     assert cls._can_mix_textgr_nz(module, hidden) is expected
+
+
+@pytest.mark.parametrize(("rows", "padded"), [(256, 256), (260, 272), (324, 336)])
+def test_textgr_nz_padding_keeps_logical_rows(rows, padded):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    node = next(n for n in ast.parse(path.read_text()).body if getattr(n, "name", "") == "_align_textgr_down")
+    scope = {"torch": torch, "F": F}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    down = torch.randn((32, rows), dtype=torch.bfloat16).T
+    original = down.clone()
+    nz = scope[node.name](down)
+    assert nz.shape == (padded, 32) and nz.is_contiguous()
+    assert torch.equal(down, original) and torch.equal(nz[:rows], original)
+    assert torch.count_nonzero(nz[rows:]) == 0
+
+
+@pytest.mark.parametrize(
+    ("backend", "mode", "padding"), [("native", 1, None), ("nz", 0, None), ("auto", 1, False), ("nz", 1, True)]
+)
+def test_textgr_weight_selection(backend, mode, padding):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    node = next(n for n in ast.parse(path.read_text()).body if getattr(n, "name", "") == "prepare_model_textgr_weights")
+    config = SimpleNamespace(textgr_backend=backend, weight_nz_mode=mode)
+    scope = {"torch": torch, "AscendTextGatedResidual": SimpleNamespace, "get_ascend_config": lambda: config}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    module = SimpleNamespace(prepare_textgr_weights=Mock(), prepare_textgr_nz_weights=Mock(return_value=False))
+    scope[node.name](SimpleNamespace(modules=lambda: [module]))
+    module.prepare_textgr_weights.assert_called_once_with()
+    if padding is None:
+        module.prepare_textgr_nz_weights.assert_not_called()
+    else:
+        module.prepare_textgr_nz_weights.assert_called_once_with(allow_padding=padding)

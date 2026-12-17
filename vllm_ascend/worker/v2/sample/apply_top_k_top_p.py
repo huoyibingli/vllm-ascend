@@ -74,7 +74,10 @@ def apply_top_k_top_p(
         input_neginf = torch.isneginf(logits)
         sentinel = torch.finfo(logits.dtype).min
         sanitized = torch.where(input_neginf, sentinel, logits)
-        out = apply_top_k_top_p_pytorch(sanitized, k=k, p=p)
+        if _USE_NPU_TOP_K_TOP_P:
+            out = _apply_top_k_top_p_npu(sanitized, k=k, p=p, has_topp_only_rows=has_topp_only_rows)
+        else:
+            out = apply_top_k_top_p_pytorch(sanitized, k=k, p=p)
         masked = torch.isneginf(out)
         out = torch.where(masked, mask_value, out)
         return torch.where(input_neginf & ~masked, float("-inf"), out)
