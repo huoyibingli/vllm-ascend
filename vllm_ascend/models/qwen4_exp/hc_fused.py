@@ -15,6 +15,7 @@ from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
@@ -88,6 +89,13 @@ def _textgr_decomposed_mix(
     return mixed, injection
 
 
+def _align_textgr_down(down: torch.Tensor) -> torch.Tensor:
+    # The fused SiLU/injection kernel masks columns after lowrank + hc_count.
+    # Pad only the derived NZ weight, leaving the native checkpoint views intact.
+    extra = -down.shape[0] % 16
+    return F.pad(down, (0, 0, 0, extra)) if extra else down.contiguous()
+
+
 class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
@@ -151,24 +159,31 @@ class AscendTextGatedResidual(GatedResidual):
             return self.input_mix_weight_down_block_inject.weight.detach()
         return self.input_mix_weight_down.weight.detach()
 
-    def prepare_textgr_nz_weights(self) -> bool:
-        """Build an immutable BF16 NZ pair for the A3 decomposed backend."""
+    def prepare_textgr_nz_weights(self, *, allow_padding: bool = False) -> bool:
+        """Build an immutable BF16 NZ pair for the A2/A3 decomposed backend."""
         self._textgr_nz_down = self._textgr_nz_up = None
         if not self._textgr_enabled or self._textgr_up is None:
             return False
         down, up = self._merged_textgr_down(), self._textgr_up
-        if any(
-            weight.dtype != torch.bfloat16
-            or weight.device.type != "npu"
-            or weight.ndim != 2
-            or any(dim == 0 or dim % 16 for dim in weight.shape)
-            for weight in (down, up)
-        ) or not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ):
+        if (
+            down.dtype != torch.bfloat16
+            or up.dtype != torch.bfloat16
+            or down.device.type != "npu"
+            or up.device.type != "npu"
+            or down.ndim != 2
+            or up.ndim != 2
+            or down.shape[0] == 0
+            or (down.shape[0] % 16 != 0 and not allow_padding)
+            or down.shape[1] == 0
+            or down.shape[1] % 16 != 0
+            or any(dim == 0 or dim % 16 for dim in up.shape)
+            or not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
+        ):
             return False
         import torch_npu
 
         try:
-            nz_down = torch_npu.npu_format_cast(down.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+            nz_down = torch_npu.npu_format_cast(_align_textgr_down(down), ACL_FORMAT_FRACTAL_NZ)
             nz_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
         except RuntimeError as exc:
             logger.warning_once("TextGR NZ weight preparation failed, retaining the stock path: %s", exc)
@@ -296,12 +311,14 @@ class AscendTextGatedResidual(GatedResidual):
 
 
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
+    config = get_ascend_config()
+    backend = config.textgr_backend if config.weight_nz_mode != 0 else "native"
     nz_bytes = 0
     nz_modules = 0
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
-            if module.prepare_textgr_nz_weights():
+            if backend != "native" and module.prepare_textgr_nz_weights(allow_padding=backend == "nz"):
                 nz_modules += 1
                 nz_bytes += sum(
                     weight.untyped_storage().nbytes() for weight in (module._textgr_nz_down, module._textgr_nz_up)

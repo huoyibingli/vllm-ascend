@@ -46,6 +46,7 @@ from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
+_GDN_CHUNK128_SIZE = 128
 # Keep this aligned with solve_tril.LARGE_BLOCK_T in ops/triton/fla/solve_tril.py.
 _GDN_SOLVE_TRIL_LARGE_BLOCK_SIZE = 608 * 2
 _GDN_CUMSUM_WORKING_SET = 2**18
@@ -145,6 +146,7 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    chunk_indices_chunk128_host: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -348,6 +350,18 @@ def _build_non_spec_chunked_prefill_metadata(
             # With no nonempty sequences, prepare_chunk_indices would call torch.cat([]).
             chunk_indices_chunk32_host = ()
 
+    # The same metadata may be consumed by a chunk64 fallback. Keep its
+    # descriptors separate. prepare_chunk_indices already skips empty requests
+    # and numbers nonempty ones densely, just like cu_seqlens_kern.
+    chunk_indices_chunk128_host = None
+    if (
+        not head_sharded_pcp
+        and getattr(builder, "_fla_gdn_chunk_size", _GDN_CHUNK_SIZE) == _GDN_CHUNK128_SIZE
+        and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK128)
+    ):
+        indices = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK128_SIZE)
+        chunk_indices_chunk128_host = tuple(indices.to(torch.int64).reshape(-1).tolist())
+
     if build_device_metadata:
         device_chunk_metadata = {
             "chunk_indices_chunk64": chunk_indices_chunk64.to(device=device, non_blocking=True),
@@ -371,6 +385,7 @@ def _build_non_spec_chunked_prefill_metadata(
         cu_seqlens_host=cu_seqlens_host,
         chunk_indices_chunk64_host=tuple(chunk_indices_chunk64.to(torch.int64).reshape(-1).tolist()),
         chunk_indices_chunk32_host=chunk_indices_chunk32_host,
+        chunk_indices_chunk128_host=chunk_indices_chunk128_host,
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
         keep_meta=keep_meta,
@@ -434,6 +449,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
+        # Validated by AscendConfig. Read once per builder, outside the layer loop.
+        additional = getattr(vllm_config, "additional_config", None) or {}
+        self._fla_gdn_chunk_size = additional.get("fla_gdn_chunk_size", _GDN_CHUNK_SIZE)
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
             and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
