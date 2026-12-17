@@ -136,8 +136,14 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        if num_tokens >= 32 and (qkv_width, num_v_heads) in ((5120, 24), (10240, 48)) and head_v_dim == 128:
-            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, 8), triton.cdiv(qkv_width, 1024))](
+        block_size = 1024
+        core_width = num_v_heads * head_v_dim
+        max_width = max(qkv_width, core_width)
+        if num_tokens >= 16 and 0 < num_v_heads <= 1024:
+            # Use multi-row tiling for all TP widths (including Qwen4-35B TP2 qkv_width=4096, NV=16):
+            # for num_tokens=32, max_width=4096, block_m=4 -> grid=(8, 4)=32 blocks (1 wave on 40 AIVs).
+            block_m = 4 if (num_tokens <= 48 and max_width <= 8192) else 8
+            _fused_gdn_projection_prepare_rows_kernel[(triton.cdiv(num_tokens, block_m), triton.cdiv(max_width, block_size))](
                 mixed_qkv,
                 b,
                 a,
@@ -149,15 +155,13 @@ def fused_gdn_prepare(
                 mixed_ba.stride(0),
                 qkv_width,
                 num_v_heads,
-                num_v_heads * head_v_dim,
-                8,
-                1024,
+                core_width,
+                block_m,
+                block_size,
             )
             z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
             return mixed_qkv, z, b, a, core_attn_out
-        block_size = 1024
-        core_width = num_v_heads * head_v_dim
-        grid = (num_tokens, triton.cdiv(max(qkv_width, core_width), block_size))
+        grid = (num_tokens, triton.cdiv(max_width, block_size))
         fused_gdn_projection_prepare_kernel[grid](
             mixed_qkv,
             b,

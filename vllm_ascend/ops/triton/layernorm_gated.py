@@ -165,8 +165,17 @@ def layer_norm_fwd_npu(
     if group_size > BLOCK_N:
         raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
 
-    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
-    BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    # Choose BLOCK_M adaptively so small decode batches (e.g. M=512, ngroups=1 -> 32 AIVs)
+    # saturate NPU vector cores in a single wave instead of idling 32/40 cores with BLOCK_M=64.
+    total_rows = M * ngroups
+    if total_rows <= 256:
+        BLOCK_M = 8
+    elif total_rows <= 640:
+        BLOCK_M = 16
+    elif total_rows <= 1280:
+        BLOCK_M = 32
+    else:
+        BLOCK_M = 64
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)

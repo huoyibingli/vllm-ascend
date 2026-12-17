@@ -602,13 +602,53 @@ def _hc_combine_final_rowpair_kernel(
                 )
 
 
+@triton.jit
+def _hc_combine_final_row_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    output_ptr,
+    rows,
+    stride_residual_row,
+    stride_block_row,
+    stride_injection_row,
+    stride_output_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    FULL_BLOCK: tl.constexpr,
+    TAIL_BLOCK: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    if row < rows:
+        residual = residual_ptr + row * stride_residual_row
+        block_output = block_output_ptr + row * stride_block_row
+        injection = injection_ptr + row * stride_injection_row
+        output = output_ptr + row * stride_output_row
+        _hc_combine_final_row_segment(
+            residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
+        )
+        if TAIL_BLOCK:
+            _hc_combine_final_row_segment(
+                residual,
+                block_output,
+                injection,
+                output,
+                FULL_BLOCK,
+                TAIL_BLOCK,
+                GROUP_DIM,
+                HC_COUNT,
+                HAS_INJECTION,
+            )
+
+
 def _hc_combine_final_rowpair(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    """Run the experimental two-row launcher independently of the stock op."""
+    """Run the experimental segmented row launcher independently of the stock op."""
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     hc_count = int(hc_count)
@@ -621,23 +661,45 @@ def _hc_combine_final_rowpair(
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
-        _hc_combine_final_rowpair_kernel[(triton.cdiv(rows, 2),)](
-            residual,
-            block_output,
-            residual if injection is None else injection,
-            output,
-            rows,
-            residual.stride(0),
-            block_output.stride(0),
-            0 if injection is None else injection.stride(0),
-            output.stride(0),
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            FULL_BLOCK=full,
-            TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
-            enable_fp_fusion=False,
-        )
+        tail = triton.next_power_of_2(remainder) if remainder else 0
+        # For small decode batches (e.g. rows=32 on 40-AIV A2), 1 row/program doubles active AIVs
+        # (16 -> 32) in a single wave; keep 2 rows/program for rows > 40 to amortize launch overhead.
+        if rows <= 40:
+            _hc_combine_final_row_kernel[(rows,)](
+                residual,
+                block_output,
+                residual if injection is None else injection,
+                output,
+                rows,
+                residual.stride(0),
+                block_output.stride(0),
+                0 if injection is None else injection.stride(0),
+                output.stride(0),
+                GROUP_DIM=group_dim,
+                HC_COUNT=hc_count,
+                HAS_INJECTION=injection is not None,
+                FULL_BLOCK=full,
+                TAIL_BLOCK=tail,
+                enable_fp_fusion=False,
+            )
+        else:
+            _hc_combine_final_rowpair_kernel[(triton.cdiv(rows, 2),)](
+                residual,
+                block_output,
+                residual if injection is None else injection,
+                output,
+                rows,
+                residual.stride(0),
+                block_output.stride(0),
+                0 if injection is None else injection.stride(0),
+                output.stride(0),
+                GROUP_DIM=group_dim,
+                HC_COUNT=hc_count,
+                HAS_INJECTION=injection is not None,
+                FULL_BLOCK=full,
+                TAIL_BLOCK=tail,
+                enable_fp_fusion=False,
+            )
     return output
 
 
