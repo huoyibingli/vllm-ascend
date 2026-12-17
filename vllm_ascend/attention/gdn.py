@@ -20,11 +20,11 @@ from inspect import signature
 
 import torch
 import torch_npu
+from catlass_recurrent_gdn import recurrent_gated_delta_rule
 from einops import rearrange
 from fla_npu.ops.ascendc import (
     causal_conv1d_fn,
     causal_conv1d_update,
-    recurrent_gated_delta_rule,
 )
 from torch import nn
 from vllm.distributed import get_pcp_group
@@ -258,22 +258,52 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
 
 
+def _run_recurrent_gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    g: torch.Tensor | None = None,
+    beta: torch.Tensor | None = None,
+    scale: float | None = None,
+    actual_seq_lengths: torch.Tensor | None = None,
+    ssm_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Invoke the CATLASS Atlas A2 recurrent GDN op directly."""
+    return recurrent_gated_delta_rule(
+        query=query,
+        key=key,
+        value=value,
+        beta=beta,
+        state=state,
+        actual_seq_lengths=actual_seq_lengths,
+        ssm_state_indices=ssm_state_indices,
+        g=g,
+        num_accepted_tokens=num_accepted_tokens,
+        A_log=kwargs.get("A_log"),
+        dt_bias=kwargs.get("dt_bias"),
+        scale=scale,
+        use_qk_l2norm_in_kernel=kwargs.get("use_qk_l2norm_in_kernel", False),
+        use_gate_in_kernel=kwargs.get("use_gate_in_kernel", False),
+        use_beta_sigmoid_in_kernel=kwargs.get("use_beta_sigmoid_in_kernel", False),
+        allow_neg_eigval=kwargs.get("allow_neg_eigval", False),
+    )
+
+
 @lru_cache(maxsize=1)
 def _supports_fused_recurrent_gdn() -> bool:
-    """Probe the installed FLA API once, without reading NPU tensor values."""
+    """Probe the CATLASS recurrent GDN API once, without reading NPU tensor values."""
     if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
         return False
     required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
-    # Hybrid wheels retain the old public wrapper signature while dispatching
-    # to the new stable backend. Inspect that selected backend once.
     try:
-        from fla_npu.ops import ascendc
-
-        resolver = getattr(ascendc, "_get_direct_op", None)
-        op = resolver("npu_recurrent_gated_delta_rule") if resolver is not None else recurrent_gated_delta_rule
-        return callable(op) and required.issubset(signature(op).parameters)
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
-        # An unavailable or uninspectable optional API must not enable fusion.
+        return callable(recurrent_gated_delta_rule) and required.issubset(
+            signature(recurrent_gated_delta_rule).parameters
+        )
+    except (TypeError, ValueError):
         return False
 
 
@@ -1091,7 +1121,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 else:
                     actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-                    core_attn_out_spec = recurrent_gated_delta_rule(
+                    core_attn_out_spec = _run_recurrent_gated_delta_rule(
                         query_spec.squeeze(0),
                         key_spec.squeeze(0),
                         value_spec.squeeze(0),
@@ -1126,7 +1156,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_decode = l2norm_fwd(query_decode.contiguous())
                 key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
+            core_attn_out_decode = _run_recurrent_gated_delta_rule(
                 query_decode.squeeze(0),
                 key_decode.squeeze(0),
                 value_decode.squeeze(0),
@@ -1308,7 +1338,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
                 key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
+            core_attn_out_non_spec = _run_recurrent_gated_delta_rule(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
                 value_non_spec.squeeze(0),

@@ -127,6 +127,10 @@ if not _npu_available:
         "recurrent_kda",
     ):
         setattr(sys.modules["fla_npu.ops.ascendc"], _fla_op, MagicMock())
+    _catlass_gdn_module = types.ModuleType("catlass_recurrent_gdn")
+    _catlass_gdn_module.__spec__ = importlib.util.spec_from_loader("catlass_recurrent_gdn", loader=None)
+    _catlass_gdn_module.recurrent_gated_delta_rule = MagicMock()  # type: ignore[attr-defined]
+    sys.modules["catlass_recurrent_gdn"] = _catlass_gdn_module
     mooncake_engine = types.ModuleType("mooncake.engine")
     mooncake_engine.__spec__ = importlib.util.spec_from_loader("mooncake.engine", loader=None)
     mooncake_engine.TransferEngine = MagicMock()  # type: ignore[attr-defined]
